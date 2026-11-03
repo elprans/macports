@@ -13,3 +13,5 @@ Portfile~
 opencode.json
 .codex
 .lat-build
+.claude
+.mcp.json
