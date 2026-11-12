@@ -1,0 +1,2683 @@
+From 346e3d6f0e153889ebf44c5d6c532ee79c4eb328 Mon Sep 17 00:00:00 2001
+From: Austin Drummond <adrum0x7@gmail.com>
+Date: Wed, 11 Nov 2026 23:12:51 -0800
+Subject: [PATCH] macos: tabs in the quick terminal
+
+Squash of the quick terminal tabs work from
+https://github.com/adrum/ghostty/tree/feat/quickterm-with-tab as of its
+merge of upstream e3ebb1d, rebased onto v1.4.0.
+
+Co-authored-by: Leonardo Bronstein Franceschetti <bronstein.franceschetti@protonmail.com>
+---
+ macos/Ghostty-Info.plist                      |  12 +
+ macos/Sources/App/AppDelegate.swift           |  23 +-
+ macos/Sources/App/MainMenu.xib                |   8 +
+ .../QuickTerminalController.swift             | 180 ++++-
+ .../QuickTerminalRestorableState.swift        |  97 ++-
+ .../QuickTerminal/QuickTerminalView.swift     |  30 +
+ .../QuickTerminal/Tab/QuickTerminalTab.swift  |  83 +++
+ .../Tab/QuickTerminalTabBarView.swift         | 386 ++++++++++
+ .../Tab/QuickTerminalTabDragDelegate.swift    | 267 +++++++
+ .../Tab/QuickTerminalTabItemView.swift        | 163 +++++
+ .../Tab/QuickTerminalTabManager.swift         | 669 ++++++++++++++++++
+ .../QuickTerminal/Tab/TabBarDropTarget.swift  |  64 ++
+ .../Terminal/BaseTerminalController.swift     |  78 +-
+ .../Terminal/TerminalController.swift         |  61 ++
+ .../Window Styles/TerminalWindow.swift        |  24 +
+ macos/Sources/Ghostty/Ghostty.App.swift       |  17 +-
+ macos/Sources/Helpers/MiddleMouseClick.swift  |  56 ++
+ .../Terminal/TerminalRestorableTests.swift    |  52 +-
+ 18 files changed, 2181 insertions(+), 89 deletions(-)
+ create mode 100644 macos/Sources/Features/QuickTerminal/QuickTerminalView.swift
+ create mode 100644 macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTab.swift
+ create mode 100644 macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabBarView.swift
+ create mode 100644 macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabDragDelegate.swift
+ create mode 100644 macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift
+ create mode 100644 macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabManager.swift
+ create mode 100644 macos/Sources/Features/QuickTerminal/Tab/TabBarDropTarget.swift
+ create mode 100644 macos/Sources/Helpers/MiddleMouseClick.swift
+
+diff --git a/macos/Ghostty-Info.plist b/macos/Ghostty-Info.plist
+index 7ffe12c..56f621e 100644
+--- a/macos/Ghostty-Info.plist
++++ b/macos/Ghostty-Info.plist
+@@ -122,6 +122,18 @@
+ 			<key>UTTypeTagSpecification</key>
+ 			<dict/>
+ 		</dict>
++		<dict>
++			<key>UTTypeConformsTo</key>
++			<array>
++				<string>public.data</string>
++			</array>
++			<key>UTTypeIdentifier</key>
++			<string>com.mitchellh.ghostty.quickterminal.tab</string>
++			<key>UTTypeDescription</key>
++			<string>Ghostty Quick Terminal Tab</string>
++			<key>UTTypeTagSpecification</key>
++			<dict/>
++		</dict>
+ 	</array>
+ </dict>
+ </plist>
+diff --git a/macos/Sources/App/AppDelegate.swift b/macos/Sources/App/AppDelegate.swift
+index d559e54..056a2a4 100644
+--- a/macos/Sources/App/AppDelegate.swift
++++ b/macos/Sources/App/AppDelegate.swift
+@@ -54,6 +54,7 @@ class AppDelegate: NSObject,
+     @IBOutlet private var menuToggleVisibility: NSMenuItem?
+     @IBOutlet private var menuToggleFullScreen: NSMenuItem?
+     @IBOutlet private var menuBringAllToFront: NSMenuItem?
++    @IBOutlet private var menuMoveTabToQuickTerminal: NSMenuItem?
+     @IBOutlet private var menuZoomSplit: NSMenuItem?
+     @IBOutlet private var menuPreviousSplit: NSMenuItem?
+     @IBOutlet private var menuNextSplit: NSMenuItem?
+@@ -467,8 +468,21 @@ class AppDelegate: NSObject,
+             }
+         }
+ 
+-        // No visible windows, open a new one.
+-        _ = TerminalController.newWindow(ghostty)
++        // If the quick terminal is currently active (initialized) AND has at
++        // least one tab, show it instead of opening a new window. Otherwise
++        // open a new regular window — including the case where the quick
++        // terminal has been emptied (last tab closed) since the user has no
++        // visible QT state to return to.
++        switch quickTerminalControllerState {
++        case .uninitialized, .pendingRestore:
++            _ = TerminalController.newWindow(ghostty)
++        case .initialized:
++            if quickController.tabManager.tabs.isEmpty {
++                _ = TerminalController.newWindow(ghostty)
++            } else if !quickController.visible {
++                quickController.animateIn()
++            }
++        }
+         return false
+     }
+ 
+@@ -1197,6 +1211,11 @@ extension AppDelegate {
+         self.menuMoveSplitDividerRight?.setImageIfDesired(systemSymbolName: "arrow.right.to.line")
+         self.menuFloatOnTop?.setImageIfDesired(systemSymbolName: "square.filled.on.square")
+         self.menuFindParent?.setImageIfDesired(systemSymbolName: "text.page.badge.magnifyingglass")
++        if #available(macOS 26.0, *) {
++            self.menuMoveTabToQuickTerminal?.setImageIfDesired(systemSymbolName: "arrow.up.to.line.square")
++        } else {
++            self.menuMoveTabToQuickTerminal?.setImageIfDesired(systemSymbolName: "arrow.up.to.line")
++        }
+     }
+ 
+     /// Sync all of our menu item keyboard shortcuts with the Ghostty configuration.
+diff --git a/macos/Sources/App/MainMenu.xib b/macos/Sources/App/MainMenu.xib
+index aab8f1f..96d2704 100644
+--- a/macos/Sources/App/MainMenu.xib
++++ b/macos/Sources/App/MainMenu.xib
+@@ -38,6 +38,7 @@
+                 <outlet property="menuMoveSplitDividerLeft" destination="wSR-ny-j1a" id="HCZ-CI-2ob"/>
+                 <outlet property="menuMoveSplitDividerRight" destination="CcX-ql-QU4" id="rIn-PK-fVM"/>
+                 <outlet property="menuMoveSplitDividerUp" destination="h9Y-40-3oo" id="dDi-Vq-I3r"/>
++                <outlet property="menuMoveTabToQuickTerminal" destination="R3q-9T-mQV" id="K7r-4M-pQS"/>
+                 <outlet property="menuNewTab" destination="uTG-Vz-hJU" id="eMg-R3-SeS"/>
+                 <outlet property="menuNewWindow" destination="Was-JA-tGl" id="lK7-3I-CPG"/>
+                 <outlet property="menuNextSplit" destination="bD7-ei-wKU" id="LeT-xw-eh4"/>
+@@ -404,6 +405,13 @@
+                                 </connections>
+                             </menuItem>
+                             <menuItem isSeparatorItem="YES" id="rlu-tP-x0P"/>
++                            <menuItem title="Move Tab to Quick Terminal" id="R3q-9T-mQV">
++                                <modifierMask key="keyEquivalentModifierMask"/>
++                                <connections>
++                                    <action selector="moveTabToQuickTerminal:" target="-1" id="J7s-5K-nPL"/>
++                                </connections>
++                            </menuItem>
++                            <menuItem isSeparatorItem="YES" id="A9q-8G-xKP"/>
+                             <menuItem title="Zoom Split" id="oPd-mn-IEH">
+                                 <modifierMask key="keyEquivalentModifierMask"/>
+                                 <connections>
+diff --git a/macos/Sources/Features/QuickTerminal/QuickTerminalController.swift b/macos/Sources/Features/QuickTerminal/QuickTerminalController.swift
+index e7e8a82..e0c5db7 100644
+--- a/macos/Sources/Features/QuickTerminal/QuickTerminalController.swift
++++ b/macos/Sources/Features/QuickTerminal/QuickTerminalController.swift
+@@ -38,6 +38,45 @@ class QuickTerminalController: BaseTerminalController {
+     let restorable: Bool
+     private var restorationState: QuickTerminalRestorableState?
+ 
++    // The tab manager for the quick terminal
++    private(set) lazy var tabManager: QuickTerminalTabManager = {
++        let manager = QuickTerminalTabManager(controller: self, restorationState: self.restorationState)
++        return manager
++    }()
++
++    /// Route the controller's title override to a tab — `tabBeingRenamed` if
++    /// the user is actively renaming via the prompt sheet, otherwise the
++    /// active tab. This lets right-click "Change Tab Title" on an inactive
++    /// tab rename it without changing the selection, while command-palette
++    /// and menu invocations still operate on the active tab.
++    override var titleOverride: String? {
++        get { renameTarget?.titleOverride }
++        set { renameTarget?.titleOverride = newValue }
++    }
++
++    /// Source the window title from `renameTarget` synchronously rather than
++    /// from `lastComputedTitle` (which is fed by the focused-surface title
++    /// subscription and lags one runloop tick behind a tab switch / rename
++    /// target change). Without this, base's `promptTabTitle` would read a
++    /// stale `window.title` when invoked right after setting `tabBeingRenamed`.
++    override func applyTitleToWindow() {
++        // Only the rename-target case needs special handling. Everything else
++        // (titleOverride set, or no tab at all) is what super already does.
++        if titleOverride == nil, let tab = renameTarget, let window {
++            window.title = Self.computeTitle(
++                title: tab.surfaceTitle,
++                bell: tab.surfaceBell,
++                config: ghostty.config)
++            return
++        }
++        super.applyTitleToWindow()
++    }
++
++    /// Whichever tab the next title read/write should target.
++    private var renameTarget: QuickTerminalTab? {
++        tabManager.tabBeingRenamed ?? tabManager.currentTab
++    }
++
+     init(_ ghostty: Ghostty.App,
+          position: QuickTerminalPosition = .top,
+          baseConfig base: Ghostty.SurfaceConfiguration? = nil,
+@@ -86,6 +125,16 @@ class QuickTerminalController: BaseTerminalController {
+             selector: #selector(onNewTab),
+             name: Ghostty.Notification.ghosttyNewTab,
+             object: nil)
++        center.addObserver(
++            tabManager,
++            selector: #selector(tabManager.onMoveTab(_:)),
++            name: .ghosttyMoveTab,
++            object: nil)
++        center.addObserver(
++            tabManager,
++            selector: #selector(tabManager.onGoToTab(_:)),
++            name: Ghostty.Notification.ghosttyGotoTab,
++            object: nil)
+         center.addObserver(
+             self,
+             selector: #selector(windowDidResize(_:)),
+@@ -136,9 +185,9 @@ class QuickTerminalController: BaseTerminalController {
+             qtWindow.initialFrame = window.frame
+         }
+ 
+-        // Setup our content
++        // Setup our content with tab support and glass effect
+         window.contentView = TerminalViewContainer {
+-            TerminalView(ghostty: ghostty, viewModel: self, delegate: self)
++            QuickTerminalView(ghostty: self.ghostty, controller: self, tabManager: tabManager)
+         }
+ 
+         // Clear out our frame at this point, the fixup from above is complete.
+@@ -222,6 +271,16 @@ class QuickTerminalController: BaseTerminalController {
+         }
+     }
+ 
++    /// Clears the rename target once the title prompt sheet (or any sheet
++    /// happening while a rename was pending) ends. We can't easily distinguish
++    /// "OK" from "Cancel" from this callback — but the base's completion
++    /// handler runs before the sheet is dismissed, so by the time we get here
++    /// any confirmed rename has already been written through our overridden
++    /// `titleOverride` setter.
++    func windowDidEndSheet(_ notification: Notification) {
++        tabManager.tabBeingRenamed = nil
++    }
++
+     override func windowDidResize(_ notification: Notification) {
+         guard let window = notification.object as? NSWindow,
+               window == self.window,
+@@ -267,13 +326,6 @@ class QuickTerminalController: BaseTerminalController {
+     override func surfaceTreeDidChange(from: SplitTree<Ghostty.SurfaceView>, to: SplitTree<Ghostty.SurfaceView>) {
+         super.surfaceTreeDidChange(from: from, to: to)
+ 
+-        // If our surface tree is nil then we animate the window out. We
+-        // defer reinitializing the tree to save some memory here.
+-        if to.isEmpty {
+-            animateOut()
+-            return
+-        }
+-
+         // If we're not empty (e.g. this isn't the first set) and we're
+         // not visible, then we animate in. This allows us to show the quick
+         // terminal when things such as undo/redo are done.
+@@ -283,6 +335,13 @@ class QuickTerminalController: BaseTerminalController {
+         }
+     }
+ 
++    override func focusedSurfaceDidChange(to: Ghostty.SurfaceView?) {
++        super.focusedSurfaceDidChange(to: to)
++
++        // Update the current tab's title subscription to track the newly focused surface
++        tabManager.currentTab?.updateFocusedSurface(to)
++    }
++
+     override func closeSurface(
+         _ node: SplitTree<Ghostty.SurfaceView>.Node,
+         withConfirmation: Bool = true
+@@ -299,16 +358,48 @@ class QuickTerminalController: BaseTerminalController {
+             return
+         }
+ 
+-        // If its the root, we check if the process exited. If it did,
+-        // then we do empty the tree.
+-        if surface.processExited {
+-            surfaceTree = .init()
++        // Always route through the tab manager so the underlying
++        // `QuickTerminalTab` and its `SurfaceView` are released, regardless
++        // of whether other tabs exist. Prompt for confirmation when any
++        // surface in the tab still has a running process.
++        guard let currentTab = tabManager.currentTab else {
++            animateOut()
+             return
+         }
+ 
+-        // If its the root then we just animate out. We never actually allow
+-        // the surface to fully close.
+-        animateOut()
++        let close: () -> Void = { [weak self] in
++            // We confirm below ourselves so the tab manager must not re-prompt.
++            self?.tabManager.closeTab(currentTab, withConfirmation: false)
++        }
++
++        if withConfirmation {
++            // Use our live surface tree rather than the tab's copy, which is
++            // only synced when switching away from the tab.
++            confirmCloseIfNeeded(of: [surfaceTree], action: close)
++        } else {
++            close()
++        }
++    }
++
++    /// Runs `action` immediately if no surface in `trees` requires confirmation,
++    /// otherwise shows a single standard "Close Terminal?" prompt for the whole
++    /// set and runs `action` only if the user confirms.
++    func confirmCloseIfNeeded(
++        of trees: [SplitTree<Ghostty.SurfaceView>],
++        action: @escaping () -> Void
++    ) {
++        guard trees.contains(where: { tree in
++            tree.contains(where: { $0.needsConfirmQuit })
++        }) else {
++            action()
++            return
++        }
++        confirmClose(
++            messageText: "Close Terminal?",
++            informativeText: "The terminal still has a running process. If you close the terminal the process will be killed."
++        ) {
++            action()
++        }
+     }
+ 
+     override func newSplit(
+@@ -357,10 +448,11 @@ class QuickTerminalController: BaseTerminalController {
+         self.previousActiveSpace = CGSSpace.active()
+ 
+         // If our surface tree is empty then we initialize a new terminal. The surface
+-        // tree can be empty if for example we run "exit" in the terminal and force
+-        // animate out.
+-        if surfaceTree.isEmpty,
+-           let ghostty_app = ghostty.app {
++        // tree can be empty after closing the last tab (we defer creating the
++        // replacement until the user re-invokes the quick terminal) or after the
++        // process exits. Note: session restoration typically happens earlier in
++        // QuickTerminalTabManager.init which restores tabs from the restorationState.
++        if surfaceTree.isEmpty, ghostty.app != nil {
+             if let tree = restorationState?.surfaceTree, !tree.isEmpty {
+                 surfaceTree = tree
+                 let view = tree.first(where: { $0.id.uuidString == restorationState?.focusedSurface }) ?? tree.first!
+@@ -375,12 +467,11 @@ class QuickTerminalController: BaseTerminalController {
+                     }
+                 }
+             } else {
+-                var config = Ghostty.SurfaceConfiguration()
+-                config.environmentVariables["GHOSTTY_QUICK_TERMINAL"] = "1"
+-
+-                let view = Ghostty.SurfaceView(ghostty_app, baseConfig: config)
+-                surfaceTree = SplitTree(view: view)
+-                focusedSurface = view
++                // Create a fresh tab via the tab manager so the new surface is
++                // tracked as a real tab instead of a raw entry in the controller's
++                // tree. This is the lazy counterpart to closeTab deferring its
++                // replacement until the next animateIn.
++                tabManager.addNewTab()
+             }
+         }
+ 
+@@ -603,6 +694,25 @@ class QuickTerminalController: BaseTerminalController {
+         })
+     }
+ 
++    /// The base implementation only updates surfaces in `self.surfaceTree`, which
++    /// for the quick terminal is just the currently selected tab. Background tabs'
++    /// surfaces live on their `QuickTerminalTab` until that tab becomes current,
++    /// so we push the scheme to them directly here before delegating to super.
++    override func updateColorSchemeForSurfaceTree() {
++        let scheme: ghostty_color_scheme_e = NSApplication.shared.effectiveAppearance.isDark
++            ? GHOSTTY_COLOR_SCHEME_DARK
++            : GHOSTTY_COLOR_SCHEME_LIGHT
++        for tab in tabManager.tabs where tab.id != tabManager.currentTab?.id {
++            for surfaceView in tab.surfaceTree {
++                if let surface = surfaceView.surface {
++                    ghostty_surface_set_color_scheme(surface, scheme)
++                }
++            }
++        }
++
++        super.updateColorSchemeForSurfaceTree()
++    }
++
+     override func syncAppearance() {
+         guard let window else { return }
+ 
+@@ -636,7 +746,6 @@ class QuickTerminalController: BaseTerminalController {
+     }
+ 
+     override func confirmCloseAsync(messageText: String, informativeText: String, confirmButtonTitle: String = "Close") async -> NSApplication.ModalResponse? {
+-
+         let waitTime = visible ? 0 : 0.25
+         animateIn()
+ 
+@@ -645,15 +754,6 @@ class QuickTerminalController: BaseTerminalController {
+         return await super.confirmCloseAsync(messageText: messageText, informativeText: informativeText, confirmButtonTitle: confirmButtonTitle)
+     }
+ 
+-    private func showNoNewTabAlert() {
+-        guard let window else { return }
+-        let alert = NSAlert()
+-        alert.messageText = "Cannot Create New Tab"
+-        alert.informativeText = "Tabs aren't supported in the Quick Terminal."
+-        alert.addButton(withTitle: "OK")
+-        alert.alertStyle = .warning
+-        alert.beginSheetModal(for: window)
+-    }
+     // MARK: First Responder
+ 
+     @IBAction override func closeWindow(_ sender: Any) {
+@@ -662,7 +762,7 @@ class QuickTerminalController: BaseTerminalController {
+     }
+ 
+     @IBAction func newTab(_ sender: Any?) {
+-        showNoNewTabAlert()
++        tabManager.addNewTab()
+     }
+ 
+     @IBAction func toggleGhosttyFullScreen(_ sender: Any) {
+@@ -682,6 +782,9 @@ class QuickTerminalController: BaseTerminalController {
+         // restore any global dock state. I think deinit should be called which
+         // would call this anyways but I can't be sure so I will do this too.
+         hiddenDock = nil
++
++        // Note: Quick terminal state is saved by AppDelegate's willEncodeRestorableState
++        // which handles encoding at the application level (not window level).
+     }
+ 
+     @objc private func onToggleFullscreen(notification: SwiftUI.Notification) {
+@@ -734,8 +837,7 @@ class QuickTerminalController: BaseTerminalController {
+         guard let surfaceView = notification.object as? Ghostty.SurfaceView else { return }
+         guard let window = surfaceView.window else { return }
+         guard window.windowController is QuickTerminalController else { return }
+-        // Tabs aren't supported with Quick Terminals or derivatives
+-        showNoNewTabAlert()
++        tabManager.addNewTab()
+     }
+ 
+     private struct DerivedConfig {
+diff --git a/macos/Sources/Features/QuickTerminal/QuickTerminalRestorableState.swift b/macos/Sources/Features/QuickTerminal/QuickTerminalRestorableState.swift
+index f32da07..8ad6d9f 100644
+--- a/macos/Sources/Features/QuickTerminal/QuickTerminalRestorableState.swift
++++ b/macos/Sources/Features/QuickTerminal/QuickTerminalRestorableState.swift
+@@ -1,24 +1,71 @@
+ import Cocoa
+ 
++/// Represents a single tab's state for restoration.
++struct QuickTerminalTabState<ViewType: NSView & Codable & Identifiable>: Codable {
++    let surfaceTree: SplitTree<ViewType>
++    let title: String
++    let titleOverride: String?
++    let tabColor: TerminalTabColor
++
++    init(surfaceTree: SplitTree<ViewType>, title: String, titleOverride: String?, tabColor: TerminalTabColor) {
++        self.surfaceTree = surfaceTree
++        self.title = title
++        self.titleOverride = titleOverride
++        self.tabColor = tabColor
++    }
++
++    init(from decoder: Decoder) throws {
++        let container = try decoder.container(keyedBy: CodingKeys.self)
++        surfaceTree = try container.decode(SplitTree<ViewType>.self, forKey: .surfaceTree)
++        title = try container.decode(String.self, forKey: .title)
++        // Provide defaults for new fields to handle old saved state
++        titleOverride = try container.decodeIfPresent(String.self, forKey: .titleOverride)
++        tabColor = try container.decodeIfPresent(TerminalTabColor.self, forKey: .tabColor) ?? .none
++    }
++
++    enum CodingKeys: String, CodingKey {
++        case surfaceTree, title, titleOverride, tabColor
++    }
++}
++
+ struct QuickTerminalRestorableState: TerminalRestorable {
+-    static var version: Int { 1 }
++    static var version: Int { 2 }
++    static var minimumVersion: Int { 1 }
+ 
+     var focusedSurface: String? {
+         internalState.focusedSurface
+     }
+ 
+-    var surfaceTree: SplitTree<Ghostty.SurfaceView> {
+-        internalState.surfaceTree
+-    }
+-
+     var screenStateEntries: QuickTerminalScreenStateCache.Entries {
+         internalState.screenStateEntries
+     }
+ 
++    var tabs: [QuickTerminalTabState<Ghostty.SurfaceView>] {
++        internalState.tabs
++    }
++
++    var currentTabIndex: Int {
++        internalState.currentTabIndex
++    }
++
++    /// Legacy property for backwards compatibility - returns the current tab's surface tree
++    var surfaceTree: SplitTree<Ghostty.SurfaceView> {
++        guard currentTabIndex < tabs.count else {
++            return internalState.surfaceTree
++        }
++        return tabs[currentTabIndex].surfaceTree
++    }
++
+     private let internalState: InternalState<Ghostty.SurfaceView>
+ 
+     init(from controller: QuickTerminalController) {
+         controller.saveScreenState(exitFullscreen: true)
++
++        // Sync the current tab's surface tree from the controller before snapshotting
++        if let currentTab = controller.tabManager.currentTab {
++            currentTab.surfaceTree = controller.surfaceTree
++        }
++
+         self.internalState = .init(from: controller)
+     }
+ 
+@@ -44,15 +91,55 @@ extension QuickTerminalRestorableState {
+         let focusedSurface: String?
+         let surfaceTree: SplitTree<ViewType>
+         let screenStateEntries: QuickTerminalScreenStateCache.Entries
++
++        // MARK: - Version 2 (1.4.0)
++        let tabs: [QuickTerminalTabState<ViewType>]
++        let currentTabIndex: Int
++
++        enum CodingKeys: String, CodingKey {
++            case focusedSurface, surfaceTree, screenStateEntries, tabs, currentTabIndex
++        }
++    }
++}
++
++extension QuickTerminalRestorableState.InternalState {
++    /// Custom decode so v1 archives (which lack `tabs`/`currentTabIndex`)
++    /// continue to decode after the v2 bump. Defined in an extension so the
++    /// memberwise initializer is still synthesized.
++    init(from decoder: Decoder) throws {
++        let container = try decoder.container(keyedBy: CodingKeys.self)
++        self.focusedSurface = try container.decodeIfPresent(String.self, forKey: .focusedSurface)
++        self.surfaceTree = try container.decode(SplitTree<ViewType>.self, forKey: .surfaceTree)
++        self.screenStateEntries = try container.decode(
++            QuickTerminalScreenStateCache.Entries.self,
++            forKey: .screenStateEntries
++        )
++        self.tabs = try container.decodeIfPresent(
++            [QuickTerminalTabState<ViewType>].self,
++            forKey: .tabs
++        ) ?? []
++        self.currentTabIndex = try container.decodeIfPresent(Int.self, forKey: .currentTabIndex) ?? 0
+     }
+ }
+ 
+ extension QuickTerminalRestorableState.InternalState where ViewType == Ghostty.SurfaceView {
+     init(from controller: QuickTerminalController) {
++        let tabManager = controller.tabManager
++        let tabs = tabManager.tabs.map { tab in
++            QuickTerminalTabState(
++                surfaceTree: tab.surfaceTree,
++                title: tab.title,
++                titleOverride: tab.titleOverride,
++                tabColor: tab.tabColor
++            )
++        }
++
+         self.init(
+             focusedSurface: controller.focusedSurface?.id.uuidString,
+             surfaceTree: controller.surfaceTree,
+             screenStateEntries: controller.screenStateCache.stateByDisplay,
++            tabs: tabs,
++            currentTabIndex: tabManager.currentTabIndex ?? 0,
+         )
+     }
+ }
+diff --git a/macos/Sources/Features/QuickTerminal/QuickTerminalView.swift b/macos/Sources/Features/QuickTerminal/QuickTerminalView.swift
+new file mode 100644
+index 0000000..8451ed7
+--- /dev/null
++++ b/macos/Sources/Features/QuickTerminal/QuickTerminalView.swift
+@@ -0,0 +1,30 @@
++import SwiftUI
++import UniformTypeIdentifiers
++
++struct QuickTerminalView: View {
++    let ghostty: Ghostty.App
++
++    var controller: QuickTerminalController
++    @ObservedObject var tabManager: QuickTerminalTabManager
++
++    var body: some View {
++        VStack(spacing: 0) {
++            if tabManager.tabs.count > 1 {
++                QuickTerminalTabBarView(ghostty: ghostty, tabManager: tabManager)
++            }
++            TerminalView(
++                ghostty: ghostty,
++                viewModel: controller,
++                delegate: controller,
++            )
++            .onDrop(of: [.quickTerminalTab], isTargeted: nil) { _ in
++                // Tab dropped on terminal surface - move to new window
++                if let tab = tabManager.draggedTab {
++                    tabManager.moveTabToNewWindow(tab)
++                    return true
++                }
++                return false
++            }
++        }
++    }
++}
+diff --git a/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTab.swift b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTab.swift
+new file mode 100644
+index 0000000..61efd71
+--- /dev/null
++++ b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTab.swift
+@@ -0,0 +1,83 @@
++import Combine
++import SwiftUI
++
++class QuickTerminalTab: ObservableObject, Identifiable {
++
++    /// User-defined title override. When set, this takes precedence over the surface title.
++    @Published var titleOverride: String?
++
++    /// The latest title from the focused surface (without any override applied).
++    @Published private(set) var surfaceTitle: String
++
++    /// Whether the focused surface currently has its bell flag set. The view layer
++    /// decides whether to prefix the title with a bell glyph based on the user's
++    /// `bell-features` config — this property just reflects raw surface state.
++    @Published private(set) var surfaceBell: Bool = false
++
++    /// The tab color for visual identification
++    @Published var tabColor: TerminalTabColor = .none
++
++    /// The current background color of the focused surface (dynamic if set,
++    /// otherwise the configured background color).
++    @Published private(set) var backgroundColor: Color?
++
++    /// The configured background opacity of the focused surface. Used to keep
++    /// the active tab visually continuous with the translucent terminal below it.
++    @Published private(set) var backgroundOpacity: Double = 1
++
++    let id = UUID()
++    var surfaceTree: SplitTree<Ghostty.SurfaceView>
++
++    /// The displayed title for the tab. Override wins, otherwise the surface title.
++    /// Bell prefix is applied at the view layer where the config is available.
++    var title: String { titleOverride ?? surfaceTitle }
++
++    private var cancellables: Set<AnyCancellable> = []
++
++    init(surfaceTree: SplitTree<Ghostty.SurfaceView>, title: String = "Terminal") {
++        self.surfaceTree = surfaceTree
++        self.surfaceTitle = surfaceTree.first { $0.focused }?.title ?? title
++
++        subscribeToSurface(surfaceTree.first { $0.focused })
++    }
++
++    /// Updates the surface subscriptions to track the given surface.
++    /// Called when the focused surface changes within this tab.
++    func updateFocusedSurface(_ surface: Ghostty.SurfaceView?) {
++        subscribeToSurface(surface)
++    }
++
++    private func subscribeToSurface(_ surface: Ghostty.SurfaceView?) {
++        cancellables.removeAll()
++        guard let surface else {
++            backgroundColor = nil
++            backgroundOpacity = 1
++            surfaceBell = false
++            return
++        }
++
++        // Mirrors BaseTerminalController's focused-surface title pipeline so the
++        // tab's `surfaceTitle` and `surfaceBell` stay in sync from a single sink.
++        surface.$title
++            .combineLatest(surface.$bell)
++            .receive(on: DispatchQueue.main)
++            .sink { [weak self] title, bell in
++                guard let self else { return }
++                self.surfaceTitle = title
++                self.surfaceBell = bell
++            }
++            .store(in: &cancellables)
++
++        // Prefer the dynamic background color (OSC 11, etc.) and fall back to the
++        // surface's configured background. Opacity always comes from the config.
++        surface.$backgroundColor
++            .combineLatest(surface.$derivedConfig)
++            .receive(on: DispatchQueue.main)
++            .sink { [weak self] dynamic, config in
++                guard let self else { return }
++                self.backgroundColor = dynamic ?? config.backgroundColor
++                self.backgroundOpacity = config.backgroundOpacity
++            }
++            .store(in: &cancellables)
++    }
++}
+diff --git a/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabBarView.swift b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabBarView.swift
+new file mode 100644
+index 0000000..dedb883
+--- /dev/null
++++ b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabBarView.swift
+@@ -0,0 +1,386 @@
++import SwiftUI
++import UniformTypeIdentifiers
++
++extension UTType {
++    /// Custom UTType for quick terminal tab drag and drop operations.
++    /// This prevents tab UUIDs from being pasted into the terminal when
++    /// a tab is accidentally dropped onto the terminal surface.
++    static let quickTerminalTab = UTType(exportedAs: "com.mitchellh.ghostty.quickterminal.tab")
++}
++
++struct QuickTerminalTabBarView: View {
++    @ObservedObject var ghostty: Ghostty.App
++    @ObservedObject var tabManager: QuickTerminalTabManager
++
++    @State private var isHoveringNewTabButton = false
++
++    /// Whether the glass effect is enabled in the config
++    private var isGlassEnabled: Bool {
++        ghostty.config.backgroundBlur.isGlassStyle
++    }
++
++    private var configuredSurfaceColor: NSColor {
++        NSColor(ghostty.config.backgroundColor)
++    }
++
++    private var configuredContrastColor: NSColor {
++        configuredSurfaceColor.isLightColor ? .black : .white
++    }
++
++    private func configuredTinted(by fraction: CGFloat) -> Color {
++        let blended = configuredSurfaceColor.blended(withFraction: fraction, of: configuredContrastColor) ?? configuredSurfaceColor
++        return Color(blended).opacity(ghostty.config.backgroundOpacity)
++    }
++
++    private var tabBarBackgroundColor: Color {
++        // When glass is enabled, leave the bar clear so the active tab composites
++        // directly onto the same glass layer as the terminal surface — any wash
++        // here would make the active tab look denser than the surface below it.
++        //
++        // Without glass, paint a very subtle themed wash so drag gaps (and the
++        // bar's footprint generally) read as "empty slot in the bar" instead of
++        // "hole through the window".
++        guard !isGlassEnabled else { return Color.clear }
++        return configuredTinted(by: 0.10)
++    }
++
++    private var newTabButtonBackgroundColor: Color {
++        if isGlassEnabled {
++            if isHoveringNewTabButton {
++                Color.white.opacity(0.25)
++            } else {
++                Color.white.opacity(0.1)
++            }
++        } else {
++            if isHoveringNewTabButton {
++                configuredTinted(by: 0.15)
++            } else {
++                ghostty.config.backgroundColor.opacity(ghostty.config.backgroundOpacity)
++            }
++        }
++    }
++
++    var body: some View {
++        HStack(spacing: 0) {
++            renderTabBar()
++            renderAddNewTabButton()
++        }
++        .frame(height: Constants.height)
++        .background(tabBarBackgroundColor)
++    }
++
++    @ViewBuilder private func renderTabBar() -> some View {
++        GeometryReader { geometry in
++            ScrollViewReader { proxy in
++                ScrollView(.horizontal, showsIndicators: false) {
++                    HStack(spacing: 0) {
++                        ForEach(Array(tabManager.tabs.enumerated()), id: \.element.id) { index, tab in
++                            renderDraggableTab(tab, at: index)
++                        }
++                    }
++                    .frame(minWidth: geometry.size.width)
++                    .animation(.easeInOut(duration: 0.2), value: tabManager.dropTargetIndex)
++                    // Transparent underlay covering the whole scroll content.
++                    // Its only job is to be a drop destination across the bar
++                    // so NSScrollView's built-in autoscroll engages even when
++                    // the cursor is over a gap or past the last tab.
++                    .background(TabBarDropTarget(tabManager: tabManager))
++                }
++                .onAppear {
++                    // `.onChange` only fires on *changes*, but on restoration the
++                    // active tab is already set before this view appears — so we
++                    // need to scroll it into view explicitly on first layout.
++                    // The async delay lets the ScrollView lay out its content first.
++                    guard let tabId = tabManager.currentTab?.id else { return }
++                    DispatchQueue.main.async {
++                        proxy.scrollTo(tabId, anchor: .center)
++                    }
++                }
++                .onChange(of: tabManager.currentTab?.id) { newTabId in
++                    if let tabId = newTabId {
++                        withAnimation {
++                            proxy.scrollTo(tabId, anchor: .center)
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    @ViewBuilder private func renderDraggableTab(_ tab: QuickTerminalTab, at index: Int) -> some View {
++        let isDraggedTab = tabManager.draggedTab?.id == tab.id
++        let sourceIndex = tabManager.draggedTab.flatMap { drag in
++            tabManager.tabs.firstIndex(where: { $0.id == drag.id })
++        }
++        let dropTargetIsAtSource = tabManager.dropTargetIndex == nil ||
++            tabManager.dropTargetIndex == sourceIndex
++
++        // Placeholder before this tab (when dragging from right)
++        if let dropIndex = tabManager.dropTargetIndex,
++           let source = sourceIndex,
++           dropIndex == index && source > index && !isDraggedTab {
++            renderDropPlaceholder()
++        }
++
++        // The tab itself (collapsed when being dragged elsewhere)
++        if isDraggedTab {
++            renderTabItem(tab, index: index)
++                .id(tab.id)
++                .opacity(0)
++                .frame(width: dropTargetIsAtSource ? nil : 0)
++        } else {
++            renderTabItem(tab, index: index)
++                .id(tab.id)
++        }
++
++        // Placeholder after this tab (when dragging from left)
++        if let dropIndex = tabManager.dropTargetIndex,
++           let source = sourceIndex,
++           dropIndex == index && source < index && !isDraggedTab {
++            renderDropPlaceholder()
++        }
++    }
++
++    @ViewBuilder private func renderDropPlaceholder() -> some View {
++        Rectangle()
++            .fill(Color.clear)
++            .frame(
++                width: tabManager.draggedTabWidth ?? Constants.dropPlaceholderWidth,
++                height: Constants.height
++            )
++    }
++
++    @ViewBuilder private func renderAddNewTabButton() -> some View {
++        Button {
++            tabManager.addNewTab()
++        } label: {
++            Image(systemName: "plus")
++                .foregroundColor(Color(NSColor.secondaryLabelColor))
++                .padding(.horizontal, Constants.addNewTabButtonHorizontalPadding)
++                .frame(width: Constants.height, height: Constants.height)
++                .background(
++                    Rectangle()
++                        .fill(newTabButtonBackgroundColor)
++                )
++        }
++        .buttonStyle(.plain)
++        .onHover { isHovering in
++            isHoveringNewTabButton = isHovering
++        }
++        .help("Create a new Tab")
++    }
++
++    @ViewBuilder private func renderTabItem(_ tab: QuickTerminalTab, index: Int) -> some View {
++        // Look up the keyboard shortcut for goto_tab:N (1-indexed)
++        let tabNumber = index + 1
++        let shortcut = tabNumber <= 9 ? tabManager.config?.keyboardShortcut(for: "goto_tab:\(tabNumber)") : nil
++
++        DraggableTabView(
++            content: QuickTerminalTabItemView(
++                tab: tab,
++                isHighlighted: tabManager.currentTab?.id == tab.id,
++                isGlassEnabled: isGlassEnabled,
++                config: ghostty.config,
++                tabsCount: tabManager.tabs.count,
++                onSelect: { tabManager.selectTab(tab) },
++                onClose: {
++                    if NSEvent.modifierFlags.contains(.option) {
++                        tabManager.closeAllTabs(except: tab)
++                    } else {
++                        tabManager.closeTab(tab)
++                    }
++                },
++                shortcut: shortcut
++            )
++            .modifier(QuickTerminalTabContextMenu(
++                tab: tab,
++                tabManager: tabManager,
++                onChangeTitle: {
++                    // Steer the controller's title pipeline at this specific
++                    // tab without changing the active selection, then reuse
++                    // the base controller's prompt sheet. The controller's
++                    // `windowDidEndSheet` clears `tabBeingRenamed` when the
++                    // sheet closes (whether confirmed or canceled).
++                    tabManager.tabBeingRenamed = tab
++                    tabManager.controller?.promptTabTitle()
++                }
++            )),
++            tab: tab,
++            tabManager: tabManager
++        )
++        .frame(maxWidth: .infinity)
++
++        Divider()
++            .background(Color(NSColor.separatorColor))
++    }
++}
++
++extension QuickTerminalTabBarView {
++    enum Constants {
++        static let height: CGFloat = 24
++        static let addNewTabButtonHorizontalPadding: CGFloat = 8
++        static let addNewTabButtonSize: CGFloat = 50
++        static let dropPlaceholderWidth: CGFloat = QuickTerminalTabItemView.Constants.minWidth
++    }
++}
++
++// MARK: - Context Menu
++
++/// A view modifier that adds an AppKit-based context menu to a view.
++/// This allows us to use custom views like the color palette in the menu.
++private struct QuickTerminalTabContextMenu: ViewModifier {
++    let tab: QuickTerminalTab
++    let tabManager: QuickTerminalTabManager
++    let onChangeTitle: () -> Void
++
++    func body(content: Content) -> some View {
++        content.overlay {
++            QuickTerminalTabContextMenuHelper(
++                tab: tab,
++                tabManager: tabManager,
++                onChangeTitle: onChangeTitle
++            )
++        }
++    }
++}
++
++/// NSViewRepresentable that handles right-click to show custom NSMenu
++private struct QuickTerminalTabContextMenuHelper: NSViewRepresentable {
++    let tab: QuickTerminalTab
++    let tabManager: QuickTerminalTabManager
++    let onChangeTitle: () -> Void
++
++    func makeNSView(context: Context) -> QuickTerminalTabContextMenuView {
++        let view = QuickTerminalTabContextMenuView()
++        view.tab = tab
++        view.tabManager = tabManager
++        view.onChangeTitle = onChangeTitle
++        return view
++    }
++
++    func updateNSView(_ nsView: QuickTerminalTabContextMenuView, context: Context) {
++        nsView.tab = tab
++        nsView.tabManager = tabManager
++        nsView.onChangeTitle = onChangeTitle
++    }
++}
++
++/// Custom NSView that shows context menu on right-click
++private class QuickTerminalTabContextMenuView: NSView {
++    var tab: QuickTerminalTab?
++    var tabManager: QuickTerminalTabManager?
++    var onChangeTitle: (() -> Void)?
++
++    override func hitTest(_ point: NSPoint) -> NSView? {
++        // Only intercept right-clicks for the context menu.
++        // Let all other clicks pass through to SwiftUI.
++        if NSEvent.pressedMouseButtons & 0x2 != 0 {
++            return super.hitTest(point)
++        }
++        return nil
++    }
++
++    override func menu(for event: NSEvent) -> NSMenu? {
++        guard let tab = tab, let tabManager = tabManager else { return nil }
++        return buildMenu(for: tab, tabManager: tabManager)
++    }
++
++    private func buildMenu(for tab: QuickTerminalTab, tabManager: QuickTerminalTabManager) -> NSMenu {
++        let menu = NSMenu()
++
++        // Close Tab
++        let closeItem = NSMenuItem(title: "Close Tab", action: #selector(closeTab), keyEquivalent: "")
++        closeItem.target = self
++        closeItem.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
++        menu.addItem(closeItem)
++
++        // Close Other Tabs
++        let closeOthersItem = NSMenuItem(title: "Close Other Tabs", action: #selector(closeOtherTabs), keyEquivalent: "")
++        closeOthersItem.target = self
++        closeOthersItem.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
++        menu.addItem(closeOthersItem)
++
++        // Close Tabs to the Right
++        let closeRightItem = NSMenuItem(title: "Close Tabs to the Right", action: #selector(closeTabsToTheRight), keyEquivalent: "")
++        closeRightItem.target = self
++        closeRightItem.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
++        // Disable if this is the last tab
++        if let tabIndex = tabManager.tabs.firstIndex(where: { $0.id == tab.id }) {
++            closeRightItem.isEnabled = tabIndex < tabManager.tabs.count - 1
++        }
++        menu.addItem(closeRightItem)
++
++        menu.addItem(NSMenuItem.separator())
++
++        // Move Tab to New Window
++        let moveToNewWindowItem = NSMenuItem(title: "Move Tab to New Window", action: #selector(moveTabToNewWindow), keyEquivalent: "")
++        moveToNewWindowItem.target = self
++        if #available(macOS 26.0, *) {
++            moveToNewWindowItem.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
++        } else {
++            moveToNewWindowItem.image = NSImage(systemSymbolName: "rectangle", accessibilityDescription: nil)
++        }
++        menu.addItem(moveToNewWindowItem)
++
++        menu.addItem(NSMenuItem.separator())
++
++        // Change Title...
++        let changeTitleItem = NSMenuItem(title: "Change Title...", action: #selector(changeTitle), keyEquivalent: "")
++        changeTitleItem.target = self
++        changeTitleItem.image = NSImage(systemSymbolName: "pencil.line", accessibilityDescription: nil)
++        menu.addItem(changeTitleItem)
++
++        // Tab Color with palette
++        let colorPaletteItem = NSMenuItem()
++        colorPaletteItem.view = makeTabColorPaletteView(
++            selectedColor: tab.tabColor
++        ) { [weak tab] color in
++            tab?.tabColor = color
++            menu.cancelTracking()
++        }
++        menu.addItem(colorPaletteItem)
++
++        return menu
++    }
++
++    @objc private func closeTab() {
++        guard let tab = tab else { return }
++        tabManager?.closeTab(tab)
++    }
++
++    @objc private func closeOtherTabs() {
++        guard let tab = tab else { return }
++        tabManager?.closeAllTabs(except: tab)
++    }
++
++    @objc private func closeTabsToTheRight() {
++        guard let tab = tab else { return }
++        tabManager?.closeTabsToTheRight(of: tab)
++    }
++
++    @objc private func moveTabToNewWindow() {
++        guard let tab = tab else { return }
++        tabManager?.moveTabToNewWindow(tab)
++    }
++
++    @objc private func changeTitle() {
++        onChangeTitle?()
++    }
++
++    private func makeTabColorPaletteView(
++        selectedColor: TerminalTabColor,
++        selectionHandler: @escaping (TerminalTabColor) -> Void
++    ) -> NSView {
++        // Shift left to better align with icon-bearing menu items.
++        // TabColorMenuView has 12px built-in leading padding; we reduce it slightly.
++        let wrappedView = TabColorMenuView(
++            selectedColor: selectedColor,
++            onSelect: selectionHandler
++        ).padding(.leading, -4)
++
++        let hostingView = NSHostingView(rootView: wrappedView)
++        hostingView.frame.size = hostingView.intrinsicContentSize
++        return hostingView
++    }
++}
++
+diff --git a/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabDragDelegate.swift b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabDragDelegate.swift
+new file mode 100644
+index 0000000..cff19d0
+--- /dev/null
++++ b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabDragDelegate.swift
+@@ -0,0 +1,267 @@
++import AppKit
++import SwiftUI
++import UniformTypeIdentifiers
++
++/// A delegate that handles drag session lifecycle for quick terminal tabs.
++/// This is needed because SwiftUI's onDrag doesn't provide callbacks for when drags end.
++class QuickTerminalTabDragDelegate: NSObject, NSDraggingSource {
++    let tab: QuickTerminalTab
++    let tabManager: QuickTerminalTabManager
++
++    init(tab: QuickTerminalTab, tabManager: QuickTerminalTabManager) {
++        self.tab = tab
++        self.tabManager = tabManager
++        super.init()
++    }
++
++    func draggingSession(
++        _ session: NSDraggingSession,
++        sourceOperationMaskFor context: NSDraggingContext
++    ) -> NSDragOperation {
++        return .move
++    }
++
++    func draggingSession(
++        _ session: NSDraggingSession,
++        endedAt screenPoint: NSPoint,
++        operation: NSDragOperation
++    ) {
++        // This is called when the drag ends, regardless of where it was dropped
++        // If draggedTab is still set, the drop wasn't handled by our drop delegates
++        guard tabManager.draggedTab != nil else { return }
++
++        // Check if we're outside the quick terminal window
++        guard let quickWindow = tabManager.controller?.window else {
++            tabManager.draggedTab = nil
++            return
++        }
++
++        if !quickWindow.frame.contains(screenPoint) {
++            // Released outside the quick terminal window.
++            if let targetWindow = findGhosttyWindowAtLocation(screenPoint),
++               isInTabBarArea(screenPoint, of: targetWindow) {
++                // Over another Ghostty window's tab bar — adopt as a new tab there.
++                tabManager.moveTabToExistingWindow(tab, targetWindow: targetWindow)
++            } else {
++                // Fully outside any Ghostty window — detach into a new window.
++                tabManager.moveTabToNewWindow(tab, at: screenPoint)
++            }
++        } else if tabManager.dragIsOverTabBar {
++            // Dropped in the tab bar — reorder if there's a valid drop target.
++            // `dragIsOverTabBar` is set by `TabBarDropTarget` via real AppKit
++            // drag callbacks, so it tracks the bar's true frame instead of
++            // relying on a hardcoded height + window-top assumption.
++            if let source = tabManager.tabs.firstIndex(where: { $0.id == tab.id }),
++               let dropIndex = tabManager.dropTargetIndex,
++               dropIndex != source {
++                let guardedDest = dropIndex > source ? dropIndex + 1 : dropIndex
++                tabManager.moveTab(from: IndexSet(integer: source), to: guardedDest)
++            }
++            tabManager.draggedTab = nil
++        } else {
++            // Released elsewhere inside the quick terminal window (terminal
++            // surface, search overlay, debug banner, etc.). Cancel the drag —
++            // we never detach into a new window from inside the quick terminal.
++            tabManager.draggedTab = nil
++        }
++    }
++
++    /// Finds a Ghostty terminal window (not quick terminal) at the given screen location.
++    private func findGhosttyWindowAtLocation(_ location: NSPoint) -> NSWindow? {
++        NSApp.orderedWindows.first { window in
++            !(window.windowController is QuickTerminalController)
++                && window.windowController is TerminalController
++                && window.frame.contains(location)
++        }
++    }
++
++    /// Checks if the given screen location is in the tab bar area of the window.
++    private func isInTabBarArea(_ location: NSPoint, of window: NSWindow) -> Bool {
++        let windowFrame = window.frame
++
++        // Calculate the actual title bar + tab bar height by measuring the difference
++        // between the window frame and the content layout rect. This works across
++        // different macOS versions and window styles.
++        let titleBarHeight = windowFrame.height - window.contentLayoutRect.height
++
++        // Use the measured height, but ensure a minimum for edge cases
++        let effectiveHeight = max(titleBarHeight, 28)
++
++        let tabBarRect = NSRect(
++            x: windowFrame.minX,
++            y: windowFrame.maxY - effectiveHeight,
++            width: windowFrame.width,
++            height: effectiveHeight
++        )
++
++        return tabBarRect.contains(location)
++    }
++}
++
++/// An NSViewRepresentable that wraps content and provides AppKit-level drag functionality.
++struct DraggableTabView<Content: View>: NSViewRepresentable {
++    let content: Content
++    let tab: QuickTerminalTab
++    let tabManager: QuickTerminalTabManager
++
++    func makeNSView(context: Context) -> DraggableTabNSView {
++        let view = DraggableTabNSView()
++        view.tab = tab
++        view.tabManager = tabManager
++        view.setupHostingView(content: content)
++        return view
++    }
++
++    func updateNSView(_ nsView: DraggableTabNSView, context: Context) {
++        nsView.updateHostingView(content: content)
++    }
++}
++
++/// The NSView that handles the actual drag operation and drop destination.
++class DraggableTabNSView: NSView {
++    var tab: QuickTerminalTab!
++    var tabManager: QuickTerminalTabManager!
++    private var hostingView: NSHostingView<AnyView>?
++    private var dragDelegate: QuickTerminalTabDragDelegate?
++    /// The location where the drag gesture started (captured on first mouseDragged event)
++    private var dragStartLocation: NSPoint?
++    /// Whether we've exceeded the drag threshold and started tracking as a real drag
++    private var isDragging = false
++    /// Minimum distance to move before starting a tab drag (prevents accidental window drags)
++    private static let dragThreshold: CGFloat = 5
++
++    func setupHostingView<Content: View>(content: Content) {
++        let hosting = NSHostingView(rootView: AnyView(content))
++        hosting.translatesAutoresizingMaskIntoConstraints = false
++        addSubview(hosting)
++
++        NSLayoutConstraint.activate([
++            hosting.leadingAnchor.constraint(equalTo: leadingAnchor),
++            hosting.trailingAnchor.constraint(equalTo: trailingAnchor),
++            hosting.topAnchor.constraint(equalTo: topAnchor),
++            hosting.bottomAnchor.constraint(equalTo: bottomAnchor)
++        ])
++
++        hostingView = hosting
++
++        // Register as a drop destination
++        registerForDraggedTypes([NSPasteboard.PasteboardType(UTType.quickTerminalTab.identifier)])
++    }
++
++    func updateHostingView<Content: View>(content: Content) {
++        hostingView?.rootView = AnyView(content)
++    }
++
++    // Note: We don't override mouseDown/mouseUp because those events go to the
++    // NSHostingView subview (for SwiftUI gesture handling), not to this parent view.
++    // Instead, we capture the start location on the first mouseDragged event.
++
++    override func mouseDragged(with event: NSEvent) {
++        let currentLocation = event.locationInWindow
++
++        // Capture start location on first drag event of a new gesture
++        if dragStartLocation == nil {
++            dragStartLocation = currentLocation
++            isDragging = false
++            return
++        }
++
++        // Check if we've moved beyond the threshold to start dragging
++        if !isDragging {
++            let distance = hypot(currentLocation.x - dragStartLocation!.x, currentLocation.y - dragStartLocation!.y)
++            guard distance >= Self.dragThreshold else { return }
++            isDragging = true
++        }
++
++        // Only initiate the drag session once
++        guard tabManager.draggedTab == nil else { return }
++
++        // Set the dragged tab and capture its width
++        tabManager.draggedTab = tab
++        tabManager.draggedTabWidth = bounds.width
++
++        // Reset tracking state now that we're starting a drag session
++        dragStartLocation = nil
++        isDragging = false
++
++        // Create the drag delegate
++        dragDelegate = QuickTerminalTabDragDelegate(tab: tab, tabManager: tabManager)
++
++        // Create the dragging item
++        let pasteboardItem = NSPasteboardItem()
++        pasteboardItem.setData(
++            tab.id.uuidString.data(using: .utf8) ?? Data(),
++            forType: NSPasteboard.PasteboardType(UTType.quickTerminalTab.identifier)
++        )
++
++        let draggingItem = NSDraggingItem(pasteboardWriter: pasteboardItem)
++
++        // Set the dragging frame to match the view
++        draggingItem.setDraggingFrame(bounds, contents: snapshot())
++
++        // Begin the drag session
++        let session = beginDraggingSession(with: [draggingItem], event: event, source: dragDelegate!)
++        session.animatesToStartingPositionsOnCancelOrFail = false
++    }
++
++    /// Creates a snapshot image of the view for the drag preview.
++    private func snapshot() -> NSImage {
++        let image = NSImage(size: bounds.size)
++        image.lockFocus()
++        if let context = NSGraphicsContext.current?.cgContext {
++            layer?.render(in: context)
++        }
++        image.unlockFocus()
++        return image
++    }
++
++    // MARK: - NSDraggingDestination
++
++    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
++        return updateDropTarget(sender)
++    }
++
++    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
++        return updateDropTarget(sender)
++    }
++
++    private func updateDropTarget(_ sender: NSDraggingInfo) -> NSDragOperation {
++        guard let draggedTab = tabManager.draggedTab,
++              let source = tabManager.tabs.firstIndex(where: { $0.id == draggedTab.id }),
++              let dest = tabManager.tabs.firstIndex(where: { $0.id == tab.id })
++        else { return [] }
++
++        // Determine if cursor is on the left or right half of the tab
++        let locationInView = convert(sender.draggingLocation, from: nil)
++        let isOnRightHalf = locationInView.x > bounds.width / 2
++
++        // Calculate effective drop index based on cursor position
++        let effectiveDest: Int
++        if dest == source {
++            // Over the source tab - use source index
++            effectiveDest = source
++        } else if dest > source {
++            // Dragging to the right - if on left half, drop before this tab
++            effectiveDest = isOnRightHalf ? dest : dest - 1
++        } else {
++            // Dragging to the left - if on right half, drop after this tab
++            effectiveDest = isOnRightHalf ? dest + 1 : dest
++        }
++
++        // Set drop target index, but avoid setting it on initial pickup
++        if effectiveDest != source {
++            tabManager.dropTargetIndex = effectiveDest
++        } else if let currentTarget = tabManager.dropTargetIndex, currentTarget != source {
++            // Returning to source after having moved away
++            tabManager.dropTargetIndex = effectiveDest
++        }
++
++        return .move
++    }
++
++    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
++        // Don't do anything here - let processDragEnd handle the move
++        // This ensures consistent behavior whether dropping on a tab or placeholder
++        return true
++    }
++}
+diff --git a/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift
+new file mode 100644
+index 0000000..35dc447
+--- /dev/null
++++ b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift
+@@ -0,0 +1,163 @@
++import SwiftUI
++
++struct QuickTerminalTabItemView: View {
++    @ObservedObject var tab: QuickTerminalTab
++
++    let isHighlighted: Bool
++    let isGlassEnabled: Bool
++    /// The active Ghostty config, used to format the title (bell prefix etc.)
++    /// via `QuickTerminalController.computeTitle` — the same rule the window
++    /// title uses for regular terminals.
++    let config: Ghostty.Config
++    /// Passed in from the bar so we can reset hover state when the tab list
++    /// changes — SwiftUI sometimes drops the `.onHover` exit when a tab
++    /// shifts out from under the cursor during an insertion/removal, which
++    /// leaves the previously-hovered tab's close button stuck visible.
++    let tabsCount: Int
++    let onSelect: () -> Void
++    let onClose: () -> Void
++    let shortcut: KeyboardShortcut?
++
++    private var displayTitle: String {
++        QuickTerminalController.computeTitle(title: tab.title, bell: tab.surfaceBell, config: config)
++    }
++
++    @State private var isHovering = false
++    @State private var isHoveringCloseButton = false
++
++    private var surfaceColor: NSColor {
++        tab.backgroundColor.map { NSColor($0) } ?? .windowBackgroundColor
++    }
++
++    private var surfaceOpacity: Double {
++        tab.backgroundOpacity
++    }
++
++    /// Color to blend the surface color toward when dimming or highlighting.
++    private var contrastColor: NSColor {
++        surfaceColor.isLightColor ? .black : .white
++    }
++
++    private func tinted(by fraction: CGFloat, opacity: Double = 1) -> Color {
++        let blended = surfaceColor.blended(withFraction: fraction, of: contrastColor) ?? surfaceColor
++        return Color(blended).opacity(opacity)
++    }
++
++    /// Extra opacity applied to inactive states when glass is enabled so the
++    /// glass effect bleeds through behind the tab bar. Kept high enough that
++    /// the tint isn't washed out by the glass — especially on light themes.
++    private var inactiveGlassOpacity: Double { isGlassEnabled ? 0.85 : 1 }
++
++    /// How far to blend the surface color toward the contrast color for
++    /// inactive/hover states. Glass needs a heavier tint since the glass
++    /// effect behind the tab dilutes the result.
++    private var hoverTint: CGFloat { isGlassEnabled ? 0.30 : 0.20 }
++    private var inactiveTint: CGFloat { isGlassEnabled ? 0.55 : 0.35 }
++
++    private var backgroundColor: Color {
++        if isHighlighted { return Color(surfaceColor).opacity(surfaceOpacity) }
++        let opacity = surfaceOpacity * inactiveGlassOpacity
++        if isHovering { return tinted(by: hoverTint, opacity: opacity) }
++        return tinted(by: inactiveTint, opacity: opacity)
++    }
++
++    private var closeButtonBackgroundColor: Color {
++        isHoveringCloseButton ? tinted(by: 0.45) : backgroundColor
++    }
++
++    private var primaryForeground: Color { Color(contrastColor) }
++    private var secondaryForeground: Color { primaryForeground.opacity(0.6) }
++
++    var body: some View {
++        HStack(spacing: Constants.horizontalSpacing) {
++            renderCloseButton()
++            renderTitle()
++            renderColorIndicator()
++            if let shortcut = shortcut {
++                renderShortcut(shortcut)
++            }
++        }
++        .padding(.horizontal, Constants.horizontalPadding)
++        .frame(height: Constants.height)
++        .frame(minWidth: Constants.minWidth, maxWidth: .infinity)
++        .background(
++            Rectangle()
++                .fill(backgroundColor)
++                .onMiddleClick(perform: onClose)
++        )
++        .onHover { isHovering in
++            self.isHovering = isHovering
++        }
++        .onChange(of: tabsCount) { _ in
++            // SwiftUI sometimes drops the `.onHover` exit when a tab shifts
++            // out from under the cursor during an insertion/removal, leaving
++            // the close button stuck visible. Force a reset; if the cursor
++            // really is over this tab the next mouse move will restore it.
++            isHovering = false
++            isHoveringCloseButton = false
++        }
++        .onTapGesture {
++            DispatchQueue.main.async {
++                onSelect()
++            }
++        }
++    }
++
++    @ViewBuilder private func renderCloseButton() -> some View {
++        Button(action: onClose) {
++            Image(systemName: "xmark")
++                .font(.system(size: Constants.closeButtonFontSize))
++                .foregroundColor(isHovering ? primaryForeground : secondaryForeground)
++                .padding(Constants.closeButtonPadding)
++        }
++        .buttonStyle(PlainButtonStyle())
++        .background(
++            RoundedRectangle(cornerSize: Constants.closeButtonCornerRadius)
++                .fill(closeButtonBackgroundColor)
++        )
++        .onHover { isHoveringCloseButton in
++            self.isHoveringCloseButton = isHoveringCloseButton
++        }
++        .help("Click to close this tab; Option-click to close all tabs except this one")
++        .opacity(isHovering ? 1 : 0)
++        .animation(.easeInOut, value: isHovering)
++    }
++
++    @ViewBuilder private func renderColorIndicator() -> some View {
++        if let color = tab.tabColor.displayColor {
++            Circle()
++                .fill(Color(color))
++                .frame(width: Constants.colorIndicatorSize, height: Constants.colorIndicatorSize)
++        }
++    }
++
++    @ViewBuilder private func renderTitle() -> some View {
++        Text(displayTitle)
++            .foregroundColor(isHighlighted ? primaryForeground : secondaryForeground)
++            .lineLimit(Constants.titleLineLimit)
++            .truncationMode(.tail)
++            .frame(minWidth: 0, maxWidth: .infinity)
++    }
++
++    @ViewBuilder private func renderShortcut(_ shortcut: KeyboardShortcut) -> some View {
++        Text(shortcut.description)
++            .font(.system(size: Constants.shortcutFontSize))
++            .foregroundColor(isHighlighted ? primaryForeground : secondaryForeground)
++            .opacity(0.7)
++    }
++}
++
++extension QuickTerminalTabItemView {
++    enum Constants {
++        static let minWidth: CGFloat = 180
++        static let height: CGFloat = 24
++        static let horizontalSpacing: CGFloat = 4
++        static let horizontalPadding: CGFloat = 8
++        static let closeButtonPadding: CGFloat = 2
++        static let closeButtonCornerRadius: CGSize = .init(width: 4, height: 4)
++        static let closeButtonFontSize: CGFloat = 10
++        static let shortcutFontSize: CGFloat = 11
++        static let colorIndicatorSize: CGFloat = 6
++        static let titleLineLimit: Int = 1
++    }
++}
+diff --git a/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabManager.swift b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabManager.swift
+new file mode 100644
+index 0000000..972588a
+--- /dev/null
++++ b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabManager.swift
+@@ -0,0 +1,669 @@
++import GhosttyKit
++import SwiftUI
++
++/// Custom TabManager for the "quick" terminal
++class QuickTerminalTabManager: ObservableObject {
++
++    /// All currently open tabs
++    @Published private(set) var tabs: [QuickTerminalTab] = []
++
++    /// The current tab in focus
++    @Published private(set) var currentTab: QuickTerminalTab? {
++        didSet {
++            if let oldTab = oldValue, let oldSurfaceTree = controller?.surfaceTree {
++                oldTab.surfaceTree = oldSurfaceTree
++            }
++
++            guard let currentTab else { return }
++
++            self.controller?.surfaceTree = currentTab.surfaceTree
++
++            DispatchQueue.main.async {
++                // Find the focused surface, or fallback to the first surface (for new tabs)
++                let surfaceToFocus = currentTab.surfaceTree.first(where: { $0.focused })
++                    ?? currentTab.surfaceTree.first
++
++                if let surface = surfaceToFocus {
++                    self.controller?.focusSurface(surface)
++                    self.controller?.syncFocusToSurfaceTree()
++                }
++
++                // This is the only way I found to force a re-render, and it's still not perfect.
++                // I'm getting some artifacts  when switching tabs, characters not rendering correctly,
++                // stuff like that.
++                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
++                    guard let surfaceTree = self.controller?.surfaceTree else { return }
++
++                    for surface in surfaceTree {
++                        surface.sizeDidChange(surface.bounds.size)
++                    }
++                }
++            }
++        }
++    }
++
++    /// The current tab being dragged
++    @Published var draggedTab: QuickTerminalTab? {
++        didSet {
++            if draggedTab == nil {
++                dropTargetIndex = nil
++                draggedTabWidth = nil
++                dragIsOverTabBar = false
++            }
++        }
++    }
++
++    /// The index where a dragged tab will be dropped (for showing placeholder)
++    @Published var dropTargetIndex: Int?
++
++    /// The width of the tab being dragged (captured at drag start)
++    var draggedTabWidth: CGFloat?
++
++    /// True while the drag cursor is over the tab bar's drop target underlay.
++    /// Set by `TabBarDropTarget`; read by `QuickTerminalTabDragDelegate` to
++    /// decide whether a drop-end inside the QT window should reorder or cancel.
++    var dragIsOverTabBar: Bool = false
++
++    /// The tab currently being renamed via the title prompt sheet. When set,
++    /// `QuickTerminalController.titleOverride` and `applyTitleToWindow` target
++    /// this tab instead of `currentTab`, allowing the user to rename an
++    /// inactive tab without changing the selection. Cleared by the controller
++    /// when the sheet ends (`windowDidEndSheet`).
++    weak var tabBeingRenamed: QuickTerminalTab? {
++        didSet { controller?.applyTitleToWindow() }
++    }
++
++    /// Reference to the "quick" terminal Controller
++    private(set) weak var controller: QuickTerminalController?
++
++    var currentTabIndex: Int? {
++        tabs.firstIndex { $0.id == currentTab?.id }
++    }
++
++    /// Access to the Ghostty config for keybinding lookups
++    var config: Ghostty.Config? {
++        controller?.ghostty.config
++    }
++
++    /// Forwards to the controller's undo manager (the app-level expiring manager).
++    /// Returns nil before the controller has a window so callers can short-circuit.
++    private var undoManager: ExpiringUndoManager? {
++        controller?.undoManager
++    }
++
++    private var undoExpiration: Duration {
++        controller?.undoExpiration ?? .seconds(60)
++    }
++
++    init(controller: QuickTerminalController, restorationState: QuickTerminalRestorableState? = nil) {
++        self.controller = controller
++
++        // Check if restoration is enabled
++        let shouldRestore = controller.ghostty.config.windowSaveState != "never"
++
++        if shouldRestore,
++           let savedState = restorationState,
++           !savedState.tabs.isEmpty {
++            // Restore tabs from saved state
++            for state in savedState.tabs {
++                let tab = QuickTerminalTab(surfaceTree: state.surfaceTree, title: state.title)
++                tab.titleOverride = state.titleOverride
++                tab.tabColor = state.tabColor
++                tabs.append(tab)
++            }
++
++            // Select the previously current tab
++            if savedState.currentTabIndex < tabs.count {
++                selectTab(tabs[savedState.currentTabIndex])
++            } else if let first = tabs.first {
++                selectTab(first)
++            }
++        } else {
++            // No saved state or restoration disabled - create default tab.
++            // Skip undo registration; the initial tab is part of setup, not a user action.
++            performAddNewTab(registerUndo: false)
++        }
++    }
++
++    /// Restores tabs from saved state. This replaces any existing tabs.
++    /// - Parameters:
++    ///   - tabStates: The saved tab states to restore
++    ///   - currentIndex: The index of the tab that should be selected
++    func restoreTabs(from tabStates: [QuickTerminalTabState<Ghostty.SurfaceView>], currentIndex: Int) {
++        // Clear existing tabs without triggering close logic
++        tabs.removeAll()
++        currentTab = nil
++
++        // Restore each tab from state
++        for state in tabStates {
++            let tab = QuickTerminalTab(surfaceTree: state.surfaceTree, title: state.title)
++            tab.titleOverride = state.titleOverride
++            tab.tabColor = state.tabColor
++            tabs.append(tab)
++        }
++
++        // Select the previously current tab
++        if currentIndex < tabs.count {
++            selectTab(tabs[currentIndex])
++        } else if let first = tabs.first {
++            selectTab(first)
++        }
++    }
++
++    // MARK: Methods
++
++    func addNewTab() {
++        performAddNewTab(registerUndo: true)
++    }
++
++    @discardableResult
++    private func performAddNewTab(registerUndo: Bool) -> QuickTerminalTab? {
++        guard let ghostty = controller?.ghostty else { return nil }
++
++        let leaf: Ghostty.SurfaceView = .init(ghostty.app!, baseConfig: nil)
++        let surfaceTree: SplitTree<Ghostty.SurfaceView> = .init(view: leaf)
++        let tabIndex = tabs.count + 1
++        let newTab = QuickTerminalTab(surfaceTree: surfaceTree, title: "Terminal \(tabIndex)")
++
++        let insertIndex = (currentTabIndex.map { $0 + 1 }) ?? tabs.count
++        insertTab(newTab, at: insertIndex, undoActionName: registerUndo ? "New Tab" : nil)
++        return newTab
++    }
++
++    /// Adds an existing surface tree as a new tab in the quick terminal.
++    /// Used when moving a tab from a regular terminal window to the quick terminal.
++    func addTabWithSurfaceTree(
++        _ surfaceTree: SplitTree<Ghostty.SurfaceView>,
++        title: String? = nil,
++        titleOverride: String? = nil,
++        tabColor: TerminalTabColor = .none
++    ) {
++        let tabIndex = tabs.count + 1
++        let newTab = QuickTerminalTab(
++            surfaceTree: surfaceTree,
++            title: title ?? "Terminal \(tabIndex)"
++        )
++        newTab.titleOverride = titleOverride
++        newTab.tabColor = tabColor
++        let insertIndex = (currentTabIndex.map { $0 + 1 }) ?? tabs.count
++        insertTab(newTab, at: insertIndex, undoActionName: "Move Tab")
++    }
++
++    func selectTab(_ tab: QuickTerminalTab) {
++        guard currentTab?.id != tab.id else { return }
++
++        currentTab = tab
++    }
++
++    /// The live surface tree for a tab. The controller owns the selected tab's
++    /// tree; the tab's own copy is only synced when switching away from it.
++    func liveSurfaceTree(for tab: QuickTerminalTab) -> SplitTree<Ghostty.SurfaceView> {
++        guard tab.id == currentTab?.id, let controller else { return tab.surfaceTree }
++        return controller.surfaceTree
++    }
++
++    /// Closes `tab`, prompting for confirmation if any of its surfaces still
++    /// has a running process. Callers that already confirmed (or must not
++    /// prompt) pass `withConfirmation: false`.
++    func closeTab(_ tab: QuickTerminalTab, withConfirmation: Bool = true) {
++        guard tabs.contains(where: { $0.id == tab.id }) else { return }
++
++        let close: () -> Void = { [weak self] in
++            self?.removeTab(tab, undoActionName: "Close Tab")
++        }
++
++        if withConfirmation {
++            confirmCloseIfNeeded(of: [tab], action: close)
++        } else {
++            close()
++        }
++    }
++
++    /// Closes all tabs except `except`, showing a single confirmation prompt
++    /// if any surface being closed still has a running process.
++    func closeAllTabs(except: QuickTerminalTab, withConfirmation: Bool = true) {
++        let toClose = self.tabs.filter { $0.id != except.id }
++        guard !toClose.isEmpty else { return }
++
++        let close: () -> Void = { [weak self] in
++            guard let self else { return }
++            self.undoManager?.beginUndoGrouping()
++            self.undoManager?.setActionName("Close Other Tabs")
++            defer { self.undoManager?.endUndoGrouping() }
++
++            for tab in toClose {
++                self.closeTab(tab, withConfirmation: false)
++            }
++        }
++
++        if withConfirmation {
++            confirmCloseIfNeeded(of: toClose, action: close)
++        } else {
++            close()
++        }
++    }
++
++    /// Closes all tabs to the right of `tab`, showing a single confirmation
++    /// prompt if any surface being closed still has a running process.
++    func closeTabsToTheRight(of tab: QuickTerminalTab, withConfirmation: Bool = true) {
++        guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
++        let toClose = Array(tabs[(index + 1)...])
++        guard !toClose.isEmpty else { return }
++
++        let close: () -> Void = { [weak self] in
++            guard let self else { return }
++            self.undoManager?.beginUndoGrouping()
++            self.undoManager?.setActionName("Close Tabs to the Right")
++            defer { self.undoManager?.endUndoGrouping() }
++
++            for tabToClose in toClose {
++                self.closeTab(tabToClose, withConfirmation: false)
++            }
++        }
++
++        if withConfirmation {
++            confirmCloseIfNeeded(of: toClose, action: close)
++        } else {
++            close()
++        }
++    }
++
++    /// Runs `action` after confirming with the user if any surface in `tabs`
++    /// still has a running process. Shows a single prompt for the whole set,
++    /// matching how regular window tabs behave.
++    private func confirmCloseIfNeeded(of tabs: [QuickTerminalTab], action: @escaping () -> Void) {
++        guard let controller else {
++            action()
++            return
++        }
++        controller.confirmCloseIfNeeded(
++            of: tabs.map { liveSurfaceTree(for: $0) },
++            action: action
++        )
++    }
++
++    func moveTab(from source: IndexSet, to destination: Int) {
++        // Capture pre-move order so we can register an undo.
++        let preMoveOrder = tabs
++        tabs.move(fromOffsets: source, toOffset: destination)
++        guard tabs.map(\.id) != preMoveOrder.map(\.id) else { return }
++        registerReorderUndo(to: preMoveOrder, actionName: "Move Tab")
++    }
++
++    // MARK: Undoable Helpers
++
++    /// Inserts a tab at the given index and (optionally) registers an undo that
++    /// closes it again. The undo closure re-registers a redo via `removeTab`.
++    private func insertTab(_ tab: QuickTerminalTab, at index: Int, undoActionName: String?) {
++        let clamped = max(0, min(index, tabs.count))
++        tabs.insert(tab, at: clamped)
++        selectTab(tab)
++
++        guard let undoActionName, let undoManager else { return }
++        undoManager.setActionName(undoActionName)
++        undoManager.registerUndo(withTarget: self, expiresAfter: undoExpiration) { target in
++            target.removeTab(tab, undoActionName: undoActionName)
++        }
++    }
++
++    /// Removes a tab without closing its surfaces (the tab object itself
++    /// retains them, so undo can restore it). Registers an undo that re-inserts.
++    ///
++    /// When the removal empties the tab list, also clears the controller's
++    /// surface tree and animates the quick terminal out. This runs here (rather
++    /// than only in `closeTab`) so it fires consistently on every removal path,
++    /// including the redo of an undone insert.
++    private func removeTab(_ tab: QuickTerminalTab, undoActionName: String?) {
++        guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
++        let previousSelection = currentTab
++
++        tabs.remove(at: index)
++
++        if currentTab?.id == tab.id {
++            if tabs.isEmpty {
++                currentTab = nil
++            } else {
++                let newIndex = min(index, tabs.count - 1)
++                selectTab(tabs[newIndex])
++            }
++        }
++
++        // Empty-tabs cleanup. Order matters: this runs *after* the
++        // currentTab → nil transition above so the dying tab has already
++        // captured the live surface tree in its `currentTab.didSet`.
++        if tabs.isEmpty {
++            controller?.surfaceTree = .init()
++            controller?.animateOut()
++        }
++
++        guard let undoActionName, let undoManager else { return }
++        undoManager.setActionName(undoActionName)
++        undoManager.registerUndo(withTarget: self, expiresAfter: undoExpiration) { target in
++            target.insertTab(tab, at: index, undoActionName: undoActionName)
++            if let previousSelection, target.tabs.contains(where: { $0.id == previousSelection.id }) {
++                target.selectTab(previousSelection)
++            }
++        }
++    }
++
++    /// Restores a previous tab ordering and registers a redo that re-applies
++    /// the current ordering.
++    private func registerReorderUndo(to previousOrder: [QuickTerminalTab], actionName: String) {
++        guard let undoManager else { return }
++        let newOrder = tabs
++        undoManager.setActionName(actionName)
++        undoManager.registerUndo(withTarget: self, expiresAfter: undoExpiration) { target in
++            target.tabs = previousOrder
++            target.registerReorderUndo(to: newOrder, actionName: actionName)
++        }
++    }
++
++    func selectNextTab() {
++        guard let currentTabIndex else { return }
++
++        let nextIndex = (currentTabIndex + 1) % tabs.count
++        selectTab(tabs[nextIndex])
++    }
++
++    func selectPreviousTab() {
++        guard let currentTabIndex else { return }
++
++        let previousIndex = (currentTabIndex - 1 + tabs.count) % tabs.count
++        selectTab(tabs[previousIndex])
++    }
++
++    /// Moves a tab to a new regular terminal window at the specified screen location.
++    /// The tab's surface tree is transferred to the new window.
++    func moveTabToNewWindow(_ tab: QuickTerminalTab, at screenLocation: NSPoint? = nil) {
++        guard let ghostty = controller?.ghostty else { return }
++        guard controller?.window != nil else { return }
++
++        // Group with the auto-empty-tab fallback in `removeTabWithoutClosingSurfaces`
++        // so undo reverses both the move AND the auto-created replacement tab.
++        undoManager?.beginUndoGrouping()
++        defer { undoManager?.endUndoGrouping() }
++
++        // Capture state before the move so undo can restore it.
++        let originalIndex = tabs.firstIndex(where: { $0.id == tab.id }) ?? tabs.count
++        let previousSelection = currentTab
++
++        // If this is the current tab, sync its surface tree from the controller
++        if currentTab?.id == tab.id, let controllerTree = controller?.surfaceTree {
++            tab.surfaceTree = controllerTree
++        }
++
++        // Capture the target location (use provided location or current mouse position)
++        let targetLocation = screenLocation ?? NSEvent.mouseLocation
++
++        // Create a new TerminalController with the existing surface tree
++        let newController = TerminalController(
++            ghostty,
++            withSurfaceTree: tab.surfaceTree
++        )
++
++        // Transfer tab title and color to the new controller/window
++        newController.titleOverride = tab.titleOverride
++
++        // Show the new window first (this triggers window loading)
++        newController.showWindow(nil)
++
++        // Position the window after showing. We need to do this in async to ensure
++        // any window cascading or layout passes have completed first.
++        if let newWindow = newController.window {
++            // Transfer tab color to the new window
++            (newWindow as? TerminalWindow)?.tabColor = tab.tabColor
++
++            let windowSize = newWindow.frame.size
++            // Position so the top center of the title bar is at the drop point
++            let newOrigin = NSPoint(
++                x: targetLocation.x - windowSize.width / 2,
++                y: targetLocation.y - windowSize.height
++            )
++            // Use async to ensure positioning happens after any pending layout
++            DispatchQueue.main.async {
++                newWindow.setFrameOrigin(newOrigin)
++                newWindow.makeKeyAndOrderFront(nil)
++            }
++        }
++
++        NSApp.activate(ignoringOtherApps: true)
++
++        // Remove the tab from the quick terminal without closing its surfaces
++        // (they're now owned by the new window)
++        removeTabWithoutClosingSurfaces(tab)
++
++        // Clear the dragged tab state
++        draggedTab = nil
++
++        registerMoveOutUndo(
++            tab: tab,
++            destinationController: newController,
++            originalIndex: originalIndex,
++            previousSelection: previousSelection,
++            actionName: "Move Tab to New Window"
++        ) { target in
++            target.moveTabToNewWindow(tab, at: targetLocation)
++        }
++    }
++
++    /// Removes a tab from the tab list without closing its surfaces.
++    /// Used when transferring a tab to a new window.
++    func removeTabWithoutClosingSurfaces(_ tab: QuickTerminalTab) {
++        guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
++
++        tabs.remove(at: index)
++
++        if currentTab?.id == tab.id {
++            if tabs.isEmpty {
++                // Add a new tab since we need at least one
++                addNewTab()
++                controller?.animateOut()
++            } else {
++                let newIndex = min(index, tabs.count - 1)
++                selectTab(tabs[newIndex])
++            }
++        }
++    }
++
++    /// Finds a Ghostty terminal window (not quick terminal) at the given screen location.
++    private func findGhosttyWindowAtLocation(_ location: NSPoint) -> NSWindow? {
++        // Get all windows ordered front to back
++        let windows = NSApp.orderedWindows
++
++        for window in windows {
++            // Skip the quick terminal window
++            if window.windowController is QuickTerminalController {
++                continue
++            }
++
++            // Check if it's a terminal window
++            guard window.windowController is TerminalController else {
++                continue
++            }
++
++            // Check if the location is within this window's frame
++            if window.frame.contains(location) {
++                return window
++            }
++        }
++
++        return nil
++    }
++
++    /// Checks if the given screen location is in the tab bar area of the window.
++    private func isInTabBarArea(_ location: NSPoint, of window: NSWindow) -> Bool {
++        let windowFrame = window.frame
++
++        // Calculate the actual title bar + tab bar height by measuring the difference
++        // between the window frame and the content layout rect. This works across
++        // different macOS versions and window styles.
++        let titleBarHeight = windowFrame.height - window.contentLayoutRect.height
++
++        // Use the measured height, but ensure a minimum for edge cases
++        let effectiveHeight = max(titleBarHeight, 28)
++
++        let tabBarRect = NSRect(
++            x: windowFrame.minX,
++            y: windowFrame.maxY - effectiveHeight,
++            width: windowFrame.width,
++            height: effectiveHeight
++        )
++
++        return tabBarRect.contains(location)
++    }
++
++    /// Moves a tab to an existing terminal window as a new tab.
++    func moveTabToExistingWindow(_ tab: QuickTerminalTab, targetWindow: NSWindow) {
++        guard let ghostty = controller?.ghostty else { return }
++        guard controller?.window != nil else { return }
++
++        // Group with the auto-empty-tab fallback in `removeTabWithoutClosingSurfaces`
++        // so undo reverses both the move AND the auto-created replacement tab.
++        undoManager?.beginUndoGrouping()
++        defer { undoManager?.endUndoGrouping() }
++
++        // Capture state before the move so undo can restore it.
++        let originalIndex = tabs.firstIndex(where: { $0.id == tab.id }) ?? tabs.count
++        let previousSelection = currentTab
++
++        // If this is the current tab, sync its surface tree from the controller
++        if currentTab?.id == tab.id, let controllerTree = controller?.surfaceTree {
++            tab.surfaceTree = controllerTree
++        }
++
++        // Create a new TerminalController with the existing surface tree
++        let newController = TerminalController(
++            ghostty,
++            withSurfaceTree: tab.surfaceTree
++        )
++
++        // Transfer tab title and color to the new controller/window
++        newController.titleOverride = tab.titleOverride
++
++        // Add the new window as a tab to the target window
++        if let newWindow = newController.window {
++            // Transfer tab color to the new window
++            (newWindow as? TerminalWindow)?.tabColor = tab.tabColor
++
++            targetWindow.addTabbedWindow(newWindow, ordered: .above)
++            newWindow.makeKeyAndOrderFront(nil)
++        }
++
++        NSApp.activate(ignoringOtherApps: true)
++
++        // Remove the tab from the quick terminal without closing its surfaces
++        removeTabWithoutClosingSurfaces(tab)
++
++        // Clear the dragged tab state
++        draggedTab = nil
++
++        registerMoveOutUndo(
++            tab: tab,
++            destinationController: newController,
++            originalIndex: originalIndex,
++            previousSelection: previousSelection,
++            actionName: "Move Tab to Window"
++        ) { [weak targetWindow] target in
++            // If the original target window is gone by redo time, fall back to
++            // detaching as a standalone window so the tab still comes back.
++            if let targetWindow {
++                target.moveTabToExistingWindow(tab, targetWindow: targetWindow)
++            } else {
++                target.moveTabToNewWindow(tab)
++            }
++        }
++    }
++
++    /// Registers an undo for "move out" operations (to a new window or to an
++    /// existing window as a tab). The undo empties the destination controller's
++    /// surface tree (so closing it doesn't kill PTYs), closes its window, and
++    /// re-inserts the tab back into the quick terminal at its original index.
++    ///
++    /// `redo` re-runs the original move so Cmd+Shift+Z restores the tab to a
++    /// fresh destination window. We capture the destination controller strongly
++    /// until the undo expires/fires so the window can be cleanly dismissed; the
++    /// retention is bounded by `undoExpiration`.
++    private func registerMoveOutUndo(
++        tab: QuickTerminalTab,
++        destinationController: TerminalController,
++        originalIndex: Int,
++        previousSelection: QuickTerminalTab?,
++        actionName: String,
++        redo: @escaping (QuickTerminalTabManager) -> Void
++    ) {
++        guard let undoManager else { return }
++        undoManager.setActionName(actionName)
++        undoManager.registerUndo(withTarget: self, expiresAfter: undoExpiration) { target in
++            // The tab still holds the surfaces. Detach them from the destination
++            // controller's tree so closing its window won't tear down PTYs.
++            destinationController.surfaceTree = .init()
++            destinationController.window?.close()
++
++            // Re-insert into the quick terminal and restore selection. We pass
++            // nil for the undo action name so this insert doesn't register its
++            // own undo — we register the proper redo (re-run the move) below.
++            target.insertTab(tab, at: originalIndex, undoActionName: nil)
++            if let previousSelection, target.tabs.contains(where: { $0.id == previousSelection.id }) {
++                target.selectTab(previousSelection)
++            }
++
++            // Register the redo: re-run the original move so Cmd+Shift+Z
++            // recreates the destination window with this tab's surfaces.
++            undoManager.setActionName(actionName)
++            undoManager.registerUndo(withTarget: target, expiresAfter: target.undoExpiration) { target in
++                redo(target)
++            }
++        }
++    }
++
++    // MARK: - Notifications
++
++    @objc func onMoveTab(_ notification: Notification) {
++        guard let target = notification.object as? Ghostty.SurfaceView else { return }
++        guard target == controller?.focusedSurface else { return }
++
++        guard
++            let action = notification.userInfo?[Notification.Name.GhosttyMoveTabKey] as? Ghostty.Action.MoveTab
++        else { return }
++
++        guard action.amount != 0 else { return }
++
++        guard let currentTabIndex else { return }
++
++        // Determine the final index we want to insert our tab
++        let finalIndex: Int
++        if action.amount < 0 {
++            finalIndex = max(0, currentTabIndex - min(currentTabIndex, -action.amount))
++        } else {
++            let remaining: Int = tabs.count - 1 - currentTabIndex
++            finalIndex = currentTabIndex + min(remaining, action.amount)
++        }
++
++        if finalIndex != currentTabIndex {
++            moveTab(from: IndexSet(integer: currentTabIndex), to: finalIndex)
++        }
++    }
++
++    @objc func onGoToTab(_ notification: Notification) {
++        // Only respond to goto_tab when the quick terminal window is focused
++        guard controller?.window?.isKeyWindow == true else { return }
++
++        guard let tabEnumAny = notification.userInfo?[Ghostty.Notification.GotoTabKey] else { return }
++        guard let tabEnum = tabEnumAny as? ghostty_action_goto_tab_e else { return }
++
++        let tabIndex: Int32 = tabEnum.rawValue
++
++        if tabIndex == GHOSTTY_GOTO_TAB_PREVIOUS.rawValue {
++            selectPreviousTab()
++        } else if tabIndex == GHOSTTY_GOTO_TAB_NEXT.rawValue {
++            selectNextTab()
++        } else if tabIndex == GHOSTTY_GOTO_TAB_LAST.rawValue {
++            selectTab(tabs[tabs.count - 1])
++        } else if tabIndex > 0 {
++            // Numeric tab index (1-indexed)
++            let arrayIndex = Int(tabIndex) - 1
++            guard arrayIndex < tabs.count else { return }
++            selectTab(tabs[arrayIndex])
++        }
++    }
++}
+diff --git a/macos/Sources/Features/QuickTerminal/Tab/TabBarDropTarget.swift b/macos/Sources/Features/QuickTerminal/Tab/TabBarDropTarget.swift
+new file mode 100644
+index 0000000..6012ad1
+--- /dev/null
++++ b/macos/Sources/Features/QuickTerminal/Tab/TabBarDropTarget.swift
+@@ -0,0 +1,64 @@
++import AppKit
++import SwiftUI
++import UniformTypeIdentifiers
++
++/// A transparent NSView that covers the full tab-strip content area and
++/// participates only as a drag destination. Two jobs:
++///
++/// 1. Give `NSScrollView` something to drive its built-in autoscroll against
++///    when the cursor is over a gap, past the last tab, or otherwise not over
++///    a per-tab destination.
++/// 2. Track whether the drag cursor is currently over the tab bar at all, so
++///    the drag delegate can use that signal for drop-end routing instead of
++///    hand-computing a tab-bar rect from window geometry.
++///
++/// Drop ordering is still owned by `DraggableTabNSView`; this view never sets
++/// `dropTargetIndex` itself.
++struct TabBarDropTarget: NSViewRepresentable {
++    @ObservedObject var tabManager: QuickTerminalTabManager
++
++    func makeNSView(context: Context) -> NSView {
++        let view = TabBarDropTargetNSView()
++        view.tabManager = tabManager
++        view.registerForDraggedTypes([
++            NSPasteboard.PasteboardType(UTType.quickTerminalTab.identifier)
++        ])
++        return view
++    }
++
++    func updateNSView(_ nsView: NSView, context: Context) {
++        (nsView as? TabBarDropTargetNSView)?.tabManager = tabManager
++    }
++}
++
++private class TabBarDropTargetNSView: NSView {
++    weak var tabManager: QuickTerminalTabManager?
++
++    // Allow per-tab destinations to receive the drag instead of this underlay
++    // when the cursor is actually over a tab. AppKit walks the responder chain
++    // top-down for drop targets; tab cells are drawn on top of this view, so
++    // they take precedence naturally.
++
++    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
++        tabManager?.dragIsOverTabBar = true
++        return .move
++    }
++
++    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
++        tabManager?.dragIsOverTabBar = true
++        // Returning `.move` keeps the drag session alive so NSScrollView's
++        // built-in autoscroll engages near the edges. Drop placement is
++        // still handled by the per-tab destinations.
++        return .move
++    }
++
++    override func draggingExited(_ sender: NSDraggingInfo?) {
++        tabManager?.dragIsOverTabBar = false
++    }
++
++    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
++        // The drag source's `draggingSession(_:endedAt:)` handles the actual
++        // reorder/move logic. We just acknowledge.
++        return true
++    }
++}
+diff --git a/macos/Sources/Features/Terminal/BaseTerminalController.swift b/macos/Sources/Features/Terminal/BaseTerminalController.swift
+index 79ca5b6..5210743 100644
+--- a/macos/Sources/Features/Terminal/BaseTerminalController.swift
++++ b/macos/Sources/Features/Terminal/BaseTerminalController.swift
+@@ -890,7 +890,10 @@ class BaseTerminalController: NSWindowController,
+             // If we have a surface, we want to listen for title changes.
+             titleSurface.$title
+                 .combineLatest(titleSurface.$bell)
+-                .map { [weak self] in self?.computeTitle(title: $0, bell: $1) ?? "" }
++                .map { [weak self] title, bell in
++                    guard let self else { return "" }
++                    return Self.computeTitle(title: title, bell: bell, config: self.ghostty.config)
++                }
+                 .sink { [weak self] in self?.titleDidChange(to: $0) }
+                 .store(in: &focusedSurfaceCancellables)
+         } else {
+@@ -899,9 +902,9 @@ class BaseTerminalController: NSWindowController,
+         }
+     }
+ 
+-    private func computeTitle(title: String, bell: Bool) -> String {
++    static func computeTitle(title: String, bell: Bool, config: Ghostty.Config) -> String {
+         var result = title
+-        if bell && ghostty.config.bellFeatures.contains(.title) {
++        if bell && config.bellFeatures.contains(.title) {
+             result = "🔔 \(result)"
+         }
+ 
+@@ -913,13 +916,14 @@ class BaseTerminalController: NSWindowController,
+         applyTitleToWindow()
+     }
+ 
+-    private func applyTitleToWindow() {
++    func applyTitleToWindow() {
+         guard let window else { return }
+ 
+         if let titleOverride {
+-            window.title = computeTitle(
++            window.title = Self.computeTitle(
+                 title: titleOverride,
+-                bell: focusedSurface?.bell ?? false)
++                bell: focusedSurface?.bell ?? false,
++                config: ghostty.config)
+             return
+         }
+ 
+@@ -1085,6 +1089,37 @@ class BaseTerminalController: NSWindowController,
+         // it virtually from here.
+     }
+ 
++    // MARK: Surface Color Scheme
++
++    /// Update the surface tree's color scheme only when it actually changes.
++    ///
++    /// Calling ``ghostty_surface_set_color_scheme`` triggers
++    /// ``syncAppearance(_:)`` via notification,
++    /// so we avoid redundant calls.
++    func updateColorSchemeForSurfaceTree() {
++        /// Derive the target scheme from `window-theme` or system appearance.
++        /// We set the scheme on surfaces so they pick the correct theme
++        /// and let ``syncAppearance(_:)`` update the window accordingly.
++        ///
++        /// Using App's effectiveAppearance here to prevent incorrect updates.
++        let themeAppearance = NSApplication.shared.effectiveAppearance
++        let scheme: ghostty_color_scheme_e
++        if themeAppearance.isDark {
++            scheme = GHOSTTY_COLOR_SCHEME_DARK
++        } else {
++            scheme = GHOSTTY_COLOR_SCHEME_LIGHT
++        }
++        guard scheme != appliedColorScheme else {
++            return
++        }
++        for surfaceView in surfaceTree {
++            if let surface = surfaceView.surface {
++                ghostty_surface_set_color_scheme(surface, scheme)
++            }
++        }
++        appliedColorScheme = scheme
++    }
++
+     // MARK: Fullscreen
+ 
+     /// Toggle fullscreen for the given mode.
+@@ -1506,37 +1541,6 @@ extension BaseTerminalController: NSMenuItemValidation {
+             return true
+         }
+     }
+-
+-    // MARK: - Surface Color Scheme
+-
+-    /// Update the surface tree's color scheme only when it actually changes.
+-    ///
+-    /// Calling ``ghostty_surface_set_color_scheme`` triggers
+-    /// ``syncAppearance(_:)`` via notification,
+-    /// so we avoid redundant calls.
+-    func updateColorSchemeForSurfaceTree() {
+-        /// Derive the target scheme from `window-theme` or system appearance.
+-        /// We set the scheme on surfaces so they pick the correct theme
+-        /// and let ``syncAppearance(_:)`` update the window accordingly.
+-        ///
+-        /// Using App's effectiveAppearance here to prevent incorrect updates.
+-        let themeAppearance = NSApplication.shared.effectiveAppearance
+-        let scheme: ghostty_color_scheme_e
+-        if themeAppearance.isDark {
+-            scheme = GHOSTTY_COLOR_SCHEME_DARK
+-        } else {
+-            scheme = GHOSTTY_COLOR_SCHEME_LIGHT
+-        }
+-        guard scheme != appliedColorScheme else {
+-            return
+-        }
+-        for surfaceView in surfaceTree {
+-            if let surface = surfaceView.surface {
+-                ghostty_surface_set_color_scheme(surface, scheme)
+-            }
+-        }
+-        appliedColorScheme = scheme
+-    }
+ }
+ 
+ // MARK: Clipboard Confirmation
+diff --git a/macos/Sources/Features/Terminal/TerminalController.swift b/macos/Sources/Features/Terminal/TerminalController.swift
+index d8e6011..30285af 100644
+--- a/macos/Sources/Features/Terminal/TerminalController.swift
++++ b/macos/Sources/Features/Terminal/TerminalController.swift
+@@ -1402,6 +1402,67 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
+         }
+     }
+ 
++    @IBAction func moveTabToQuickTerminal(_ sender: Any?) {
++        guard let window = window else { return }
++        guard let appDelegate = NSApplication.shared.delegate as? AppDelegate else { return }
++
++        // Get the tab color from the window
++        let tabColor = (window as? TerminalWindow)?.tabColor ?? .none
++
++        // Get the title and title override
++        let title = window.title
++        let customTitle = titleOverride
++
++        // Get the surface tree and clear it from this controller BEFORE transferring
++        // This prevents the surfaces from being closed when the window closes
++        let tree = surfaceTree
++        surfaceTree = .init()
++
++        // Close the original window/tab first
++        if let tabGroup = window.tabGroup, tabGroup.windows.count > 1 {
++            tabGroup.removeWindow(window)
++            window.close()
++        } else {
++            window.close()
++        }
++
++        // Add the surface tree to the quick terminal
++        let quickController = appDelegate.quickController
++        quickController.tabManager.addTabWithSurfaceTree(
++            tree,
++            title: title,
++            titleOverride: customTitle,
++            tabColor: tabColor
++        )
++
++        // Show the quick terminal (use animateIn to ensure it's shown, not toggled)
++        if !quickController.visible {
++            quickController.animateIn()
++        }
++
++        // Ensure focus is properly set after the window is ready
++        // Use asyncAfter to give the view hierarchy time to update
++        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
++            // Make the quick terminal window key first
++            if let qtWindow = quickController.window {
++                qtWindow.makeKeyAndOrderFront(nil)
++            }
++
++            NSApp.activate(ignoringOtherApps: true)
++
++            // Focus the first surface in the transferred tree
++            if let surface = quickController.surfaceTree.first {
++                quickController.focusSurface(surface)
++                quickController.syncFocusToSurfaceTree()
++
++                // Force a re-render of all surfaces
++                for surfaceView in quickController.surfaceTree {
++                    surfaceView.sizeDidChange(surfaceView.bounds.size)
++                }
++            }
++        }
++    }
++
+     @IBAction func returnToDefaultSize(_ sender: Any?) {
+         guard let window, let defaultSize else { return }
+         defaultSize.apply(to: window)
+diff --git a/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift b/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift
+index 81b6666..8821249 100644
+--- a/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift	
++++ b/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift	
+@@ -757,6 +757,7 @@ private struct TabColorIndicatorView: View {
+ 
+ extension TerminalWindow {
+     private static let closeTabsOnRightMenuItemIdentifier = NSUserInterfaceItemIdentifier("com.mitchellh.ghostty.closeTabsOnTheRightMenuItem")
++    private static let moveToQuickTerminalMenuItemIdentifier = NSUserInterfaceItemIdentifier("com.mitchellh.ghostty.moveToQuickTerminalMenuItem")
+     private static let changeTitleMenuItemIdentifier = NSUserInterfaceItemIdentifier("com.mitchellh.ghostty.changeTitleMenuItem")
+     private static let tabColorSeparatorIdentifier = NSUserInterfaceItemIdentifier("com.mitchellh.ghostty.tabColorSeparator")
+ 
+@@ -765,6 +766,12 @@ extension TerminalWindow {
+     func configureTabContextMenuIfNeeded(_ menu: NSMenu) {
+         guard isTabContextMenu(menu) else { return }
+ 
++        // Remove our custom items to prevent duplicates
++        menu.removeItems(withIdentifiers: [
++            Self.closeTabsOnRightMenuItemIdentifier,
++            Self.moveToQuickTerminalMenuItemIdentifier
++        ])
++
+         // Get the target from an existing menu item. The native tab context menu items
+         // target the specific window/controller that was right-clicked, not the focused one.
+         // We need to use that same target so validation and action use the correct tab.
+@@ -791,6 +798,23 @@ extension TerminalWindow {
+             }
+         }
+ 
++        // Move Tab to Quick Terminal - insert after "Show All Tabs" (toggleTabOverview:)
++        let moveToQuickItem = NSMenuItem(
++            title: "Move Tab to Quick Terminal",
++            action: #selector(TerminalController.moveTabToQuickTerminal(_:)),
++            keyEquivalent: ""
++        )
++        moveToQuickItem.identifier = Self.moveToQuickTerminalMenuItemIdentifier
++        moveToQuickItem.target = targetController
++        if #available(macOS 26.0, *) {
++            moveToQuickItem.setImageIfDesired(systemSymbolName: "arrow.up.to.line.square")
++        } else {
++            moveToQuickItem.setImageIfDesired(systemSymbolName: "arrow.up.to.line")
++        }
++        if menu.insertItem(moveToQuickItem, after: NSSelectorFromString("toggleTabOverview:")) == nil {
++            menu.addItem(moveToQuickItem)
++        }
++
+         appendTabModifierSection(to: menu, target: targetController)
+     }
+ 
+diff --git a/macos/Sources/Ghostty/Ghostty.App.swift b/macos/Sources/Ghostty/Ghostty.App.swift
+index b9dc4b2..c1f06f8 100644
+--- a/macos/Sources/Ghostty/Ghostty.App.swift
++++ b/macos/Sources/Ghostty/Ghostty.App.swift
+@@ -1274,8 +1274,12 @@ extension Ghostty {
+                     guard let surface = target.target.surface else { return false }
+                     guard let surfaceView = self.surfaceView(from: surface) else { return false }
+ 
+-                    // See gotoTab for notes on this check.
+-                    guard (surfaceView.window?.tabGroup?.windows.count ?? 0) > 1 else { return false }
++                    // Check if we have multiple tabs. For regular terminals, check native tab group.
++                    // For QuickTerminal, always allow the notification (QuickTerminal manages its own tabs).
++                    let isQuickTerminal = surfaceView.window?.windowController is QuickTerminalController
++                    if !isQuickTerminal {
++                        guard (surfaceView.window?.tabGroup?.windows.count ?? 0) > 1 else { return false }
++                    }
+ 
+                     NotificationCenter.default.post(
+                         name: .ghosttyMoveTab,
+@@ -1330,9 +1334,12 @@ extension Ghostty {
+                     guard let surface = target.target.surface else { return false }
+                     guard let surfaceView = self.surfaceView(from: surface) else { return false }
+ 
+-                    // Similar to goto_split (see comment there) about our performability,
+-                    // we should make this more accurate later.
+-                    guard (surfaceView.window?.tabGroup?.windows.count ?? 0) > 1 else { return false }
++                    // Check if we have multiple tabs. For regular terminals, check native tab group.
++                    // For QuickTerminal, always allow the notification (QuickTerminal manages its own tabs).
++                    let isQuickTerminal = surfaceView.window?.windowController is QuickTerminalController
++                    if !isQuickTerminal {
++                        guard (surfaceView.window?.tabGroup?.windows.count ?? 0) > 1 else { return false }
++                    }
+ 
+                     NotificationCenter.default.post(
+                         name: Notification.ghosttyGotoTab,
+diff --git a/macos/Sources/Helpers/MiddleMouseClick.swift b/macos/Sources/Helpers/MiddleMouseClick.swift
+new file mode 100644
+index 0000000..ebb0489
+--- /dev/null
++++ b/macos/Sources/Helpers/MiddleMouseClick.swift
+@@ -0,0 +1,56 @@
++import SwiftUI
++
++/// Allows us to capture and handle middle mouse click events.
++///
++/// WARNING: This will overlay the entire View it's applied to,
++/// so it "disables" other normal events from that View.
++private class MiddleClickNSView: NSView {
++    var onMiddleClick: () -> Void
++
++    init(onMiddleClick: @escaping () -> Void) {
++        self.onMiddleClick = onMiddleClick
++        super.init(frame: .zero)
++    }
++
++    required init?(coder: NSCoder) {
++        fatalError("init(coder:) has not been implemented")
++    }
++
++    override func otherMouseDown(with event: NSEvent) {
++        if event.buttonNumber == Constants.middleMouseClickButtonNumber {
++            onMiddleClick()
++        }
++    }
++}
++
++extension MiddleClickNSView {
++    enum Constants {
++        static let middleMouseClickButtonNumber = 2
++    }
++}
++
++private struct MiddleClickRepresentable: NSViewRepresentable {
++    var onMiddleClick: () -> Void
++
++    func makeNSView(context: Context) -> MiddleClickNSView {
++        MiddleClickNSView(onMiddleClick: onMiddleClick)
++    }
++
++    func updateNSView(_ nsView: MiddleClickNSView, context: Context) {
++        nsView.onMiddleClick = onMiddleClick
++    }
++}
++
++private struct MiddleClickModifier: ViewModifier {
++    var action: () -> Void
++
++    func body(content: Content) -> some View {
++        content.overlay(MiddleClickRepresentable(onMiddleClick: action))
++    }
++}
++
++extension View {
++    func onMiddleClick(perform action: @escaping () -> Void) -> some View {
++        self.modifier(MiddleClickModifier(action: action))
++    }
++}
+diff --git a/macos/Tests/Terminal/TerminalRestorableTests.swift b/macos/Tests/Terminal/TerminalRestorableTests.swift
+index 9345f3c..d443186 100644
+--- a/macos/Tests/Terminal/TerminalRestorableTests.swift
++++ b/macos/Tests/Terminal/TerminalRestorableTests.swift
+@@ -9,7 +9,7 @@ struct TerminalRestorableTests {
+         #expect(TerminalRestorableState.version == 7)
+         #expect(TerminalRestorableState.minimumVersion == 5)
+ 
+-        #expect(QuickTerminalRestorableState.version == 1)
++        #expect(QuickTerminalRestorableState.version == 2)
+         #expect(QuickTerminalRestorableState.minimumVersion == 1)
+     }
+ 
+@@ -35,6 +35,56 @@ struct TerminalRestorableTests {
+         #expect(state.screenStateEntries.isEmpty)
+         #expect(state.surfaceTree.contains(where: { $0.id.uuidString == "2F2F2D93-944C-474A-83BA-4DC1868C3EB9" }))
+         #expect(state.surfaceTree.contains(where: { $0.id.uuidString == "994C673F-B4C5-49EE-B044-65006652636D" }))
++
++        // v1 archives have no tab info; the v2 decoder must default these.
++        #expect(state.tabs.isEmpty)
++        #expect(state.currentTabIndex == 0)
++    }
++
++    @MainActor
++    @Test func quickTerminalRestorableV2Roundtrip() throws {
++        let tree1 = try SplitTreeTests.makeHorizontalSplit()
++        let tree2 = try SplitTreeTests.makeHorizontalSplit()
++
++        let internalState = QuickTerminalRestorableState.InternalState<MockView>(
++            focusedSurface: "focus-id",
++            surfaceTree: tree1.0,
++            screenStateEntries: [:],
++            tabs: [
++                QuickTerminalTabState(
++                    surfaceTree: tree1.0,
++                    title: "tab-one",
++                    titleOverride: nil,
++                    tabColor: .none
++                ),
++                QuickTerminalTabState(
++                    surfaceTree: tree2.0,
++                    title: "tab-two",
++                    titleOverride: "renamed",
++                    tabColor: .green
++                ),
++            ],
++            currentTabIndex: 1
++        )
++
++        let original = DummyQuickTerminalRestorableState(internalState)
++        let data = try archive(CodableBridge(original), className: "CodableBridge<QuickTerminal>")
++
++        let decoded: CodableBridge<DummyQuickTerminalRestorableState> = try unarchive(
++            data,
++            className: "CodableBridge<QuickTerminal>"
++        )
++        let restored = decoded.value.internalState
++
++        #expect(restored.focusedSurface == "focus-id")
++        #expect(restored.tabs.count == 2)
++        #expect(restored.tabs[0].title == "tab-one")
++        #expect(restored.tabs[0].titleOverride == nil)
++        #expect(restored.tabs[0].tabColor == .none)
++        #expect(restored.tabs[1].title == "tab-two")
++        #expect(restored.tabs[1].titleOverride == "renamed")
++        #expect(restored.tabs[1].tabColor == .green)
++        #expect(restored.currentTabIndex == 1)
+     }
+ 
+     // To generate old data: created a dummy class, archive, and copy the printed result
+-- 
+2.54.0 (Apple Git-157)
+

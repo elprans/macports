@@ -1,0 +1,53 @@
+From 4b152334e9cc26d7b35f1b80c0e3d3a47e29876a Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Tue, 22 Sep 2026 19:23:01 -0700
+Subject: [PATCH] macos: apply title font to quick terminal tabs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Quick Terminal tab labels always used the SwiftUI system font and ignored window-title-font-family.
+
+Resolve
+  │ the configured family through NSFont for tab titles and shortcut labels while preserving their existing sizes and system-font fallback.
+---
+ .../QuickTerminal/Tab/QuickTerminalTabItemView.swift     | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift
+index 35dc447..6812919 100644
+--- a/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift
++++ b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift
+@@ -22,6 +22,12 @@ struct QuickTerminalTabItemView: View {
+         QuickTerminalController.computeTitle(title: tab.title, bell: tab.surfaceBell, config: config)
+     }
+ 
++    private func titleFont(size: CGFloat) -> Font? {
++        guard let family = config.windowTitleFontFamily,
++              let font = NSFont(name: family, size: size) else { return nil }
++        return Font(font)
++    }
++
+     @State private var isHovering = false
+     @State private var isHoveringCloseButton = false
+ 
+@@ -133,6 +139,7 @@ struct QuickTerminalTabItemView: View {
+ 
+     @ViewBuilder private func renderTitle() -> some View {
+         Text(displayTitle)
++            .font(titleFont(size: NSFont.systemFontSize))
+             .foregroundColor(isHighlighted ? primaryForeground : secondaryForeground)
+             .lineLimit(Constants.titleLineLimit)
+             .truncationMode(.tail)
+@@ -141,7 +148,7 @@ struct QuickTerminalTabItemView: View {
+ 
+     @ViewBuilder private func renderShortcut(_ shortcut: KeyboardShortcut) -> some View {
+         Text(shortcut.description)
+-            .font(.system(size: Constants.shortcutFontSize))
++            .font(titleFont(size: Constants.shortcutFontSize) ?? .system(size: Constants.shortcutFontSize))
+             .foregroundColor(isHighlighted ? primaryForeground : secondaryForeground)
+             .opacity(0.7)
+     }
+-- 
+2.54.0 (Apple Git-157)
+

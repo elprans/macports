@@ -1,6 +1,6 @@
 # Port inventory
 
-The overlay contains 28 ports. Thirteen shadow ports in the default MacPorts tree, while fifteen add software that the default tree does not currently package.
+The overlay contains 29 ports. Thirteen shadow ports in the default MacPorts tree, while sixteen add software that the default tree does not currently package.
 
 ## Patch maintenance
 
@@ -18,7 +18,7 @@ The trusted project layer authorizes one uniform operation set for an exact port
 
 Codex loads `.codex/rules/macports-overlay.rules` for this root. `/private/etc/sudoers.d/macports-agent-maintenance` consolidates the exact NOPASSWD grants; use plain `sudo` so preauthorized commands run without agent confirmation.
 
-The admitted ports are `codex`, `qemu`, `edk2-uefi`, and `FreeRDP`. Replace `<port>` below with exactly one admitted name; every admitted port has the same operations.
+The admitted ports are `codex`, `qemu`, `edk2-uefi`, `FreeRDP`, and `ghostty`. Replace `<port>` below with exactly one admitted name; every admitted port has the same operations.
 
 This list is exhaustive, not illustrative. Agents must use only these exact command forms and must not attempt or request approval for alternatives such as `port install`; the forced source-only upgrade is the sole authorized rebuild or reinstall path.
 
@@ -77,3 +77,4 @@ These ports have no matching port in the default tree, so their pages describe b
 - [[veil]] — Go-built deployment configuration transformer
 - [[removemacai]] — Swift CLI for disabling Apple Intelligence and removing its models
 - [[kache]] — Rust and C/C++ compiler cache with APFS-compressed store outputs
+- [[ghostty]] — Signed source build of the Ghostty terminal with a tab-command keybind

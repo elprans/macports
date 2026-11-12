@@ -1,0 +1,150 @@
+# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+PortGroup           app 1.1
+
+name                ghostty
+version             1.4.0
+revision            0
+
+categories          aqua sysutils
+platforms           {darwin >= 22}
+supported_archs     arm64 x86_64
+installs_libs       no
+license             MIT
+maintainers         {gmail.com:elprans @elprans} \
+                    openmaintainer
+
+description         Fast, feature-rich, native terminal emulator
+long_description    Ghostty is a terminal emulator that uses platform-native \
+                    UI and GPU acceleration. This port builds the macOS \
+                    application from the release source tarball with tabs in \
+                    the quick terminal and a new_tab_command keybind action.
+
+homepage            https://ghostty.org/
+master_sites        https://release.files.ghostty.org/${version}/
+
+checksums           rmd160  a0151df7511ae6749b1fb34de74de5638e9131ac \
+                    sha256  cb188ac6c3a8278d5fd7bfef15d8c017104c87f638b5560eb38024a71ae0f005 \
+                    size    42573170
+
+app.create          no
+# Same local identity as the codex port; a stable signer keeps Keychain and
+# privacy approvals across rebuilds.
+app.signing_identity "MacPorts Local Code Signing"
+app.signing_args    --force --options runtime
+
+# Ghostty 1.4 requires Zig 0.17, so the build names that series' own command
+# rather than the zig selector. The overlay's zig-0.17 replaces the default
+# tree's, whose compiler computes wrong package hashes.
+depends_build       port:zig-0.17
+set zig_bin         ${prefix}/bin/zig-0.17
+
+# The macOS app is an Xcode project that zig build drives through
+# xcodebuild; the Command Line Tools alone cannot build it. The build selects
+# this Xcode itself, so the active developer directory may stay on the
+# Command Line Tools; use_xcode would instead require xcode-select to point
+# at a full Xcode.
+set xcode_developer_dir /Applications/Xcode.app/Contents/Developer
+
+# Tabs in the quick terminal, squashed from adrum/ghostty's
+# feat/quickterm-with-tab, then local refinements on top. new_tab_command
+# opens a tab running a given command, so a keybind can open a tab that runs
+# something other than the configured command.
+patchfiles          patch-quick-terminal-tabs.diff \
+                    patch-quick-terminal-tab-title-font.diff \
+                    patch-quick-terminal-inactive-tabs.diff \
+                    patch-new-tab-command.diff
+patch.pre_args      -p1
+
+use_configure       no
+
+set zig_cache       ${workpath}/zig-cache
+set tool_bin        ${workpath}/tool-bin
+set app_bundle      ${worksrcpath}/zig-out/Ghostty.app
+
+pre-build {
+    if {![file isdirectory ${xcode_developer_dir}]} {
+        return -code error "Ghostty needs Xcode at ${xcode_developer_dir}"
+    }
+    # zig build gives xcodebuild an environment holding only PATH, so a
+    # wrapper first on PATH selects Xcode. Xcode keeps DerivedData, the Swift
+    # package checkouts and SwiftPM's caches under the account's home rather
+    # than HOME, where the build sandbox forbids writes, so the wrapper moves
+    # them into the work directory; CFFIXED_USER_HOME catches the rest of
+    # Foundation's per-user paths.
+    xinstall -d ${tool_bin} ${workpath}/.home
+    set wrapper [open ${tool_bin}/xcodebuild w]
+    puts ${wrapper} "#!/bin/sh"
+    puts ${wrapper} "export DEVELOPER_DIR=[shellescape ${xcode_developer_dir}]"
+    puts ${wrapper} "export HOME=[shellescape ${workpath}/.home]"
+    puts ${wrapper} "export CFFIXED_USER_HOME=[shellescape ${workpath}/.home]"
+    # SwiftPM evaluates package manifests, and the compiler runs macro plugins
+    # such as SwiftUI's, under sandbox-exec, which cannot nest inside the
+    # MacPorts build sandbox; that sandbox still confines both.
+    # zig build discards xcodebuild's standard output, where compiler errors
+    # go, so the wrapper keeps it in a log. -create-xcframework takes no
+    # project options.
+    puts ${wrapper} "case \"\$1\" in -create-xcframework) exec /usr/bin/xcodebuild \"\$@\" ;; esac"
+    puts ${wrapper} "exec /usr/bin/xcodebuild \"\$@\" -IDECustomDerivedDataLocation=[shellescape ${workpath}/DerivedData] -clonedSourcePackagesDirPath [shellescape ${workpath}/SourcePackages] -packageCachePath [shellescape ${workpath}/swiftpm-cache] -IDEPackageSupportDisableManifestSandbox=YES 'OTHER_SWIFT_FLAGS=\$(inherited) -disable-sandbox' >>[shellescape ${workpath}/xcodebuild.log]"
+    close ${wrapper}
+    file attributes ${tool_bin}/xcodebuild -permissions 0755
+}
+
+# zig build fetches the dependencies itself and checks each against the hash
+# pinned in build.zig.zon. Ghostty's offline recipe, fetch-zig-cache.sh with
+# --system, does not work with Zig 0.17: its package cache holds archives
+# rather than unpacked trees, and the build runner panics on such a --system
+# directory, with the official Zig release as well.
+# MacPorts sets DEVELOPER_DIR to its own developer directory over build.env, so
+# the command sets it itself: the shader step runs /usr/bin/xcrun metal, and
+# only Xcode carries the Metal toolchain.
+build.cmd           /usr/bin/env DEVELOPER_DIR=${xcode_developer_dir} ${zig_bin} build
+build.target
+# Without git metadata the build would call itself 1.4.0-dev on the tip
+# release channel. Release builds bundle only the compiled terminfo; the
+# source is bundled too, for installing Ghostty's terminfo on remote hosts.
+build.args          -Doptimize=ReleaseFast \
+                    -Dversion-string=${version} \
+                    -Demit-terminfo=true \
+                    -Demit-termcap=true \
+                    -Dxcframework-target=native
+build.env-append    ZIG_GLOBAL_CACHE_DIR=${zig_cache} \
+                    ZIG_LOCAL_CACHE_DIR=${workpath}/zig-local-cache \
+                    HOME=${workpath}/.home
+build.env-append    PATH=${tool_bin}:${prefix}/bin:$env(PATH)
+# zig build schedules its own jobs.
+use_parallel_build  no
+
+post-build {
+    # The Xcode project carries placeholder bundle versions; Ghostty's release
+    # workflow sets them before signing.
+    set info_plist ${app_bundle}/Contents/Info.plist
+    system "/usr/libexec/PlistBuddy -c [shellescape "Set :CFBundleShortVersionString ${version}"] -c [shellescape "Set :CFBundleVersion ${version}"] [shellescape ${info_plist}]"
+
+    set signing_identity [lindex ${app.signing_identity} 0]
+    # Sign nested code inside out, keeping each item's own identifier and
+    # entitlements, then the app with the local-build entitlements. Without
+    # a Team ID, library validation would reject the bundled Sparkle
+    # framework, so those entitlements disable it as Ghostty's own local
+    # builds do.
+    set nested [exec /usr/bin/find ${app_bundle}/Contents -depth \
+        ( -name *.xpc -o -name *.app -o -name *.framework -o -name *.plugin \
+          -o -name Autoupdate ) -print]
+    foreach item [split ${nested} "\n"] {
+        system "/usr/bin/codesign --sign [shellescape ${signing_identity}] ${app.signing_args} --preserve-metadata=identifier,entitlements,flags [shellescape ${item}]"
+    }
+    system "/usr/bin/codesign --sign [shellescape ${signing_identity}] ${app.signing_args} --entitlements [shellescape ${worksrcpath}/macos/GhosttyReleaseLocal.entitlements] [shellescape ${app_bundle}]"
+    system "/usr/bin/codesign --verify --deep --strict [shellescape ${app_bundle}]"
+}
+
+destroot {
+    xinstall -d ${destroot}${applications_dir} ${destroot}${prefix}/bin
+    copy ${app_bundle} ${destroot}${applications_dir}
+    ln -s ${applications_dir}/Ghostty.app/Contents/MacOS/ghostty \
+        ${destroot}${prefix}/bin/ghostty
+}
+
+livecheck.type      regex
+livecheck.url       https://ghostty.org/download
+livecheck.regex     {release\.files\.ghostty\.org/([0-9.]+)/}

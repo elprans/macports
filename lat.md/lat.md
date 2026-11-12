@@ -21,6 +21,10 @@ lat:
       repo: https://github.com/FreeRDP/FreeRDP
       commit: 9ffb78fc6db8bd540ef85434d2b1b41656a2b4a7
       strategy: fetch
+    ghostty:
+      repo: https://github.com/ghostty-org/ghostty
+      commit: 83fb95624b0439ee660c2679b43b38c8b63769cd
+      strategy: fetch
 ---
 This graph describes why each port exists in the local overlay and how it differs from the default MacPorts tree.
 

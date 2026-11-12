@@ -1,0 +1,41 @@
+From 541f07aef81b6cd33653ec9932e1cc6a75fcc127 Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Tue, 22 Sep 2026 19:09:40 -0700
+Subject: [PATCH] macos: darken inactive quick terminal tabs
+
+Inactive tabs on dark themes were blended too far toward white, making them appear overly bright relative to the terminal surface.
+
+Use reduced hover and inactive tint strengths for dark surfaces while preserving the existing light-theme behavior and stronger glass tints.
+---
+ .../Tab/QuickTerminalTabItemView.swift            | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift
+index 6812919..57d53a0 100644
+--- a/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift
++++ b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabItemView.swift
+@@ -55,10 +55,17 @@ struct QuickTerminalTabItemView: View {
+     private var inactiveGlassOpacity: Double { isGlassEnabled ? 0.85 : 1 }
+ 
+     /// How far to blend the surface color toward the contrast color for
+-    /// inactive/hover states. Glass needs a heavier tint since the glass
+-    /// effect behind the tab dilutes the result.
+-    private var hoverTint: CGFloat { isGlassEnabled ? 0.30 : 0.20 }
+-    private var inactiveTint: CGFloat { isGlassEnabled ? 0.55 : 0.35 }
++    /// inactive/hover states. Dark themes use a lighter touch so inactive tabs
++    /// remain dark gray; glass needs more tint because it dilutes the result.
++    private var hoverTint: CGFloat {
++        if surfaceColor.isLightColor { return isGlassEnabled ? 0.30 : 0.20 }
++        return isGlassEnabled ? 0.18 : 0.10
++    }
++
++    private var inactiveTint: CGFloat {
++        if surfaceColor.isLightColor { return isGlassEnabled ? 0.55 : 0.35 }
++        return isGlassEnabled ? 0.30 : 0.18
++    }
+ 
+     private var backgroundColor: Color {
+         if isHighlighted { return Color(surfaceColor).opacity(surfaceOpacity) }
+-- 
+2.54.0 (Apple Git-157)
+

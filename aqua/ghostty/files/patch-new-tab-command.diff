@@ -1,0 +1,436 @@
+From 1cd98c5c7945e65af565830d5857d157fe9f239c Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <elvis@vercel.com>
+Date: Wed, 11 Nov 2026 22:49:17 -0800
+Subject: [PATCH] Add a new_tab_command keybind action and
+ split-inherit-command
+
+new_tab_command opens a new tab that runs the given command instead of
+the configured one, inheriting everything else as new_tab does, and
+closes on exit like a tab running the configured command. The quick
+terminal's tabs honour it too.
+
+With split-inherit-command, a split of a surface opened with its own
+command, such as by new_tab_command or AppleScript, runs that command
+instead of the configured one. Tabs and windows keep the configured
+command. Only the macOS app implements either.
+---
+ include/ghostty.h                             |  8 +++++
+ .../QuickTerminalController.swift             |  6 +++-
+ .../Tab/QuickTerminalTabManager.swift         | 13 ++++++---
+ macos/Sources/Ghostty/Ghostty.App.swift       | 20 +++++++++++--
+ .../Ghostty/Surface View/SurfaceView.swift    |  6 ++++
+ src/Surface.zig                               | 10 +++++++
+ src/apprt/action.zig                          | 20 +++++++++++++
+ src/apprt/embedded.zig                        | 29 ++++++++++++++++++-
+ src/apprt/gtk/class/application.zig           |  3 ++
+ src/config/Config.zig                         |  8 +++++
+ src/input/Binding.zig                         | 28 ++++++++++++++++++
+ src/input/command.zig                         |  1 +
+ 12 files changed, 144 insertions(+), 8 deletions(-)
+
+diff --git a/include/ghostty.h b/include/ghostty.h
+index 9a12b9c..33241ba 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -518,6 +518,7 @@ typedef struct {
+   const char* initial_input;
+   bool wait_after_command;
+   ghostty_surface_context_e context;
++  bool close_after_command;
+ } ghostty_surface_config_s;
+ 
+ typedef struct {
+@@ -922,6 +923,11 @@ typedef struct {
+   uint64_t duration;
+ } ghostty_action_command_finished_s;
+ 
++// apprt.action.NewTabCommand.C
++typedef struct {
++  const char* command;
++} ghostty_action_new_tab_command_s;
++
+ // apprt.action.StartSearch.C
+ typedef struct {
+   const char* needle;
+@@ -1016,6 +1022,7 @@ typedef enum {
+   GHOSTTY_ACTION_COPY_TITLE_TO_CLIPBOARD,
+   GHOSTTY_ACTION_MOVE_TAB_TO_NEW_WINDOW,
+   GHOSTTY_ACTION_RESIZE_WINDOW,
++  GHOSTTY_ACTION_NEW_TAB_COMMAND,
+ } ghostty_action_tag_e;
+ 
+ typedef union {
+@@ -1060,6 +1067,7 @@ typedef union {
+   ghostty_action_search_selected_s search_selected;
+   ghostty_action_readonly_e readonly;
+   ghostty_action_open_config_e open_config;
++  ghostty_action_new_tab_command_s new_tab_command;
+ } ghostty_action_u;
+ 
+ typedef struct {
+diff --git a/macos/Sources/Features/QuickTerminal/QuickTerminalController.swift b/macos/Sources/Features/QuickTerminal/QuickTerminalController.swift
+index e0c5db7..8e65d92 100644
+--- a/macos/Sources/Features/QuickTerminal/QuickTerminalController.swift
++++ b/macos/Sources/Features/QuickTerminal/QuickTerminalController.swift
+@@ -837,7 +837,11 @@ class QuickTerminalController: BaseTerminalController {
+         guard let surfaceView = notification.object as? Ghostty.SurfaceView else { return }
+         guard let window = surfaceView.window else { return }
+         guard window.windowController is QuickTerminalController else { return }
+-        tabManager.addNewTab()
++        // Inherited tab configurations carry no command, so one with a command
++        // comes from new_tab_command; ordinary new tabs stay fresh surfaces.
++        let config = notification.userInfo?[Ghostty.Notification.NewSurfaceConfigKey]
++            as? Ghostty.SurfaceConfiguration
++        tabManager.addNewTab(baseConfig: config?.command == nil ? nil : config)
+     }
+ 
+     private struct DerivedConfig {
+diff --git a/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabManager.swift b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabManager.swift
+index 972588a..d0c31a7 100644
+--- a/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabManager.swift
++++ b/macos/Sources/Features/QuickTerminal/Tab/QuickTerminalTabManager.swift
+@@ -152,15 +152,20 @@ class QuickTerminalTabManager: ObservableObject {
+ 
+     // MARK: Methods
+ 
+-    func addNewTab() {
+-        performAddNewTab(registerUndo: true)
++    /// Add a tab. A `baseConfig` sets what the new surface runs, as the
++    /// `new_tab_command` binding requests.
++    func addNewTab(baseConfig: Ghostty.SurfaceConfiguration? = nil) {
++        performAddNewTab(registerUndo: true, baseConfig: baseConfig)
+     }
+ 
+     @discardableResult
+-    private func performAddNewTab(registerUndo: Bool) -> QuickTerminalTab? {
++    private func performAddNewTab(
++        registerUndo: Bool,
++        baseConfig: Ghostty.SurfaceConfiguration? = nil
++    ) -> QuickTerminalTab? {
+         guard let ghostty = controller?.ghostty else { return nil }
+ 
+-        let leaf: Ghostty.SurfaceView = .init(ghostty.app!, baseConfig: nil)
++        let leaf: Ghostty.SurfaceView = .init(ghostty.app!, baseConfig: baseConfig)
+         let surfaceTree: SplitTree<Ghostty.SurfaceView> = .init(view: leaf)
+         let tabIndex = tabs.count + 1
+         let newTab = QuickTerminalTab(surfaceTree: surfaceTree, title: "Terminal \(tabIndex)")
+diff --git a/macos/Sources/Ghostty/Ghostty.App.swift b/macos/Sources/Ghostty/Ghostty.App.swift
+index c1f06f8..b347663 100644
+--- a/macos/Sources/Ghostty/Ghostty.App.swift
++++ b/macos/Sources/Ghostty/Ghostty.App.swift
+@@ -605,6 +605,10 @@ extension Ghostty {
+             case GHOSTTY_ACTION_NEW_TAB:
+                 newTab(app, target: target)
+ 
++            case GHOSTTY_ACTION_NEW_TAB_COMMAND:
++                guard let command = action.action.new_tab_command.command else { return false }
++                newTab(app, target: target, command: String(cString: command))
++
+             case GHOSTTY_ACTION_NEW_SPLIT:
+                 newSplit(app, target: target, direction: action.action.new_split)
+ 
+@@ -957,7 +961,13 @@ extension Ghostty {
+             }
+         }
+ 
+-        private static func newTab(_ app: ghostty_app_t, target: ghostty_target_s) {
++        /// Open a new tab. A `command` replaces the configured command for
++        /// that tab only, as the `new_tab_command` binding requests.
++        private static func newTab(
++            _ app: ghostty_app_t,
++            target: ghostty_target_s,
++            command: String? = nil
++        ) {
+             switch target.tag {
+             case GHOSTTY_TARGET_APP:
+                 NotificationCenter.default.post(
+@@ -980,11 +990,17 @@ extension Ghostty {
+                     return
+                 }
+ 
++                var config = SurfaceConfiguration(from: ghostty_surface_inherited_config(surface, GHOSTTY_SURFACE_CONTEXT_TAB))
++                if let command {
++                    // Like the configured command, it closes the tab on exit.
++                    config.command = command
++                    config.closeAfterCommand = true
++                }
+                 NotificationCenter.default.post(
+                     name: Notification.ghosttyNewTab,
+                     object: surfaceView,
+                     userInfo: [
+-                        Notification.NewSurfaceConfigKey: SurfaceConfiguration(from: ghostty_surface_inherited_config(surface, GHOSTTY_SURFACE_CONTEXT_TAB)),
++                        Notification.NewSurfaceConfigKey: config,
+                     ]
+                 )
+ 
+diff --git a/macos/Sources/Ghostty/Surface View/SurfaceView.swift b/macos/Sources/Ghostty/Surface View/SurfaceView.swift
+index e1fab0a..d62b0da 100644
+--- a/macos/Sources/Ghostty/Surface View/SurfaceView.swift	
++++ b/macos/Sources/Ghostty/Surface View/SurfaceView.swift	
+@@ -596,6 +596,10 @@ extension Ghostty {
+         /// Wait after the command
+         var waitAfterCommand: Bool = false
+ 
++        /// Close when the command exits, as for the configured command,
++        /// instead of waiting as scripted commands do
++        var closeAfterCommand: Bool = false
++
+         /// Context for surface creation
+         var context: ghostty_surface_context_e = GHOSTTY_SURFACE_CONTEXT_WINDOW
+ 
+@@ -609,6 +613,7 @@ extension Ghostty {
+             if let command = config.command {
+                 self.command = String.init(cString: command, encoding: .utf8)
+             }
++            self.closeAfterCommand = config.close_after_command
+ 
+             // Convert the C env vars to Swift dictionary
+             if config.env_var_count > 0, let envVars = config.env_vars {
+@@ -639,6 +644,7 @@ extension Ghostty {
+ 
+             // Set wait after command
+             config.wait_after_command = waitAfterCommand
++            config.close_after_command = closeAfterCommand
+ 
+             // Set context
+             config.context = context
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 369bb23..44aa742 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -5453,6 +5453,16 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool
+             {},
+         ),
+ 
++        .new_tab_command => |command| {
++            const value = try self.alloc.dupeSentinel(u8, command, 0);
++            defer self.alloc.free(value);
++            return try self.rt_app.performAction(
++                .{ .surface = self },
++                .new_tab_command,
++                .{ .command = value },
++            );
++        },
++
+         .close_tab => |v| return try self.rt_app.performAction(
+             .{ .surface = self },
+             .close_tab,
+diff --git a/src/apprt/action.zig b/src/apprt/action.zig
+index 708898e..227c301 100644
+--- a/src/apprt/action.zig
++++ b/src/apprt/action.zig
+@@ -364,6 +364,10 @@ pub const Action = union(Key) {
+     /// split or the window is fullscreen.
+     resize_window: ResizeWindow,
+ 
++    /// Open a new tab running the given command instead of the configured
++    /// one. Otherwise the same as `new_tab`.
++    new_tab_command: NewTabCommand,
++
+     /// Sync with: ghostty_action_tag_e
+     pub const Key = enum(c_int) {
+         quit,
+@@ -436,6 +440,7 @@ pub const Action = union(Key) {
+         copy_title_to_clipboard,
+         move_tab_to_new_window,
+         resize_window,
++        new_tab_command,
+ 
+         test "ghostty.h Action.Key" {
+             try lib.checkGhosttyHEnum(Key, "GHOSTTY_ACTION_");
+@@ -1026,6 +1031,21 @@ pub const CommandFinished = struct {
+     }
+ };
+ 
++pub const NewTabCommand = struct {
++    command: [:0]const u8,
++
++    // Sync with: ghostty_action_new_tab_command_s
++    pub const C = extern struct {
++        command: [*:0]const u8,
++    };
++
++    pub fn cval(self: NewTabCommand) C {
++        return .{
++            .command = self.command.ptr,
++        };
++    }
++};
++
+ pub const StartSearch = struct {
+     needle: [:0]const u8,
+ 
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index 697f0a7..9a2dd52 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -458,6 +458,13 @@ pub const Surface = struct {
+     /// that getTitle works without the implementer needing to save it.
+     title: ?[:0]const u8 = null,
+ 
++    /// The command this surface was opened with in place of the configured
++    /// one, which splits inherit with `split-inherit-command`.
++    command_override: ?[:0]const u8 = null,
++
++    /// Whether the surface closes when that command exits.
++    close_after_command: bool = false,
++
+     /// Surface initialization options.
+     pub const Options = extern struct {
+         /// The platform that this surface is being initialized for and
+@@ -499,6 +506,10 @@ pub const Surface = struct {
+ 
+         /// Context for the new surface
+         context: apprt.surface.NewSurfaceContext = .window,
++
++        /// Close the surface when `command` exits, as for the configured
++        /// command, instead of waiting as scripted commands do.
++        close_after_command: bool = false,
+     };
+ 
+     pub fn init(self: *Surface, app: *App, opts: Options) !void {
+@@ -569,9 +580,15 @@ pub const Surface = struct {
+             const cmd = std.mem.sliceTo(c_command, 0);
+             if (cmd.len > 0) {
+                 config.command = .{ .shell = cmd };
+-                config.@"wait-after-command" = true;
++                if (!opts.close_after_command) config.@"wait-after-command" = true;
++                self.command_override = try app.core_app.alloc.dupeSentinel(u8, cmd, 0);
++                self.close_after_command = opts.close_after_command;
+             }
+         }
++        errdefer if (self.command_override) |v| {
++            app.core_app.alloc.free(v);
++            self.command_override = null;
++        };
+ 
+         // Apply any environment variables that were requested.
+         if (opts.env_var_count > 0) {
+@@ -637,6 +654,7 @@ pub const Surface = struct {
+ 
+         // Free our title
+         if (self.title) |v| self.app.core_app.alloc.free(v);
++        if (self.command_override) |v| self.app.core_app.alloc.free(v);
+ 
+         // Remove ourselves from the list of known surfaces in the app.
+         self.app.core_app.deleteSurface(self);
+@@ -1205,9 +1223,18 @@ pub const Surface = struct {
+             break :wd self.app.core_app.alloc.dupeSentinel(u8, cwd, 0) catch null;
+         };
+ 
++        // A split of a surface opened with its own command runs it too.
++        const command: ?[*:0]const u8 = command: {
++            if (context != .split or !self.app.config.@"split-inherit-command") break :command null;
++            const override = self.command_override orelse break :command null;
++            break :command override.ptr;
++        };
++
+         return .{
+             .font_size = font_size,
+             .working_directory = working_directory,
++            .command = command,
++            .close_after_command = command != null and self.close_after_command,
+             .context = context,
+         };
+     }
+diff --git a/src/apprt/gtk/class/application.zig b/src/apprt/gtk/class/application.zig
+index 08d5d7c..cd92803 100644
+--- a/src/apprt/gtk/class/application.zig
++++ b/src/apprt/gtk/class/application.zig
+@@ -737,6 +737,9 @@ pub const Application = extern struct {
+ 
+             .new_tab => return Action.newTab(target, .none),
+ 
++            // Only the macOS app opens tabs with a command override.
++            .new_tab_command => return false,
++
+             .new_window => try Action.newWindow(
+                 self,
+                 switch (target) {
+diff --git a/src/config/Config.zig b/src/config/Config.zig
+index 19667ab..3d56fff 100644
+--- a/src/config/Config.zig
++++ b/src/config/Config.zig
+@@ -2098,6 +2098,14 @@ keybind: Keybinds = .{},
+ /// working directory will be used (the `working-directory` option).
+ @"split-inherit-working-directory": bool = true,
+ 
++/// If true, a new split runs the command of the split it came from when that
++/// split was opened with its own command, such as by the `new_tab_command`
++/// keybind action or AppleScript, instead of the configured `command`. New
++/// tabs and windows always run the configured `command`.
++///
++/// This is currently only supported on macOS.
++@"split-inherit-command": bool = false,
++
+ /// If true, new windows and tabs will inherit the font size of the previously
+ /// focused window. If no window was previously focused, the default font size
+ /// will be used. If this is false, the default font size specified in the
+diff --git a/src/input/Binding.zig b/src/input/Binding.zig
+index 7db3cf6..124e01c 100644
+--- a/src/input/Binding.zig
++++ b/src/input/Binding.zig
+@@ -559,6 +559,15 @@ pub const Action = union(enum) {
+     /// Open a new tab.
+     new_tab,
+ 
++    /// Open a new tab that runs the given command instead of the configured
++    /// `command`. The value has the same syntax as `command`, including the
++    /// `direct:` and `shell:` prefixes; everything else is inherited as for
++    /// `new_tab`. Colons in the command are fine since only the first one
++    /// separates the action from its value.
++    ///
++    /// Example: `keybind = super+alt+t=new_tab_command:/bin/zsh -l`
++    new_tab_command: []const u8,
++
+     /// Go to the previous tab.
+     previous_tab,
+ 
+@@ -1444,6 +1453,7 @@ pub const Action = union(enum) {
+             // come from. For example `new_window` needs to be sourced to
+             // a surface so inheritance can be done correctly.
+             .new_tab,
++            .new_tab_command,
+             .previous_tab,
+             .next_tab,
+             .last_tab,
+@@ -3402,6 +3412,24 @@ test "parse: action with enum" {
+     }
+ }
+ 
++test "parse: new_tab_command" {
++    const testing = std.testing;
++
++    // The command keeps its own colons, spaces and quotes.
++    {
++        const binding = try parseSingle("super+alt+t=new_tab_command:'/Apps/Mac (Host).app/run.sh' -l:x");
++        try testing.expect(binding.action == .new_tab_command);
++        try testing.expectEqualStrings(
++            "'/Apps/Mac (Host).app/run.sh' -l:x",
++            binding.action.new_tab_command,
++        );
++        try testing.expectEqual(Action.Scope.surface, binding.action.scope());
++    }
++
++    // A command is required.
++    try testing.expectError(Error.InvalidFormat, parseSingle("a=new_tab_command"));
++}
++
+ test "parse: action with enum with default" {
+     const testing = std.testing;
+ 
+diff --git a/src/input/command.zig b/src/input/command.zig
+index 115979e..161b069 100644
+--- a/src/input/command.zig
++++ b/src/input/command.zig
+@@ -727,6 +727,7 @@ fn actionCommands(action: Action.Key) []const Command {
+         .adjust_selection,
+         .jump_to_prompt,
+         .write_scrollback_file,
++        .new_tab_command,
+         .goto_tab,
+         .resize_split,
+         .activate_key_table,
+-- 
+2.54.0 (Apple Git-157)
+

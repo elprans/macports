@@ -10,7 +10,7 @@ The default tree builds and installs the compiler with zig2, the C-translated bo
 
 The installed lib has no `std/tz`, `std/zip` or `compiler/Maker/Fetch/git`. That is by design: `build.zig` leaves out their test data, the only files they hold.
 
-So a post-build step has stage3 build the compiler once more, with the options CMake gives zig2 and the source tree's own lib. Destroot installs that stage4 compiler, lib and language reference instead of the CMake install.
+So a post-build step has stage3 build the compiler once more, with the options CMake gives zig2 and the source tree's own lib. Destroot installs that stage4 compiler, lib and language reference instead of the CMake install. [[ghostty]] builds with this toolchain.
 
 ## Version bumps
 
