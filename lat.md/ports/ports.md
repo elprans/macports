@@ -1,6 +1,6 @@
 # Port inventory
 
-The overlay contains 27 ports. Twelve shadow ports in the default MacPorts tree, while fifteen add software that the default tree does not currently package.
+The overlay contains 28 ports. Thirteen shadow ports in the default MacPorts tree, while fifteen add software that the default tree does not currently package.
 
 ## Patch maintenance
 
@@ -56,6 +56,7 @@ These ports take precedence over an existing MacPorts port and must be reviewed 
 - [[opencode]] — Straightforward older OpenCode pin
 - [[sccache]] — Newer sccache release with regenerated offline Cargo sources
 - [[cdrtools]] — Default cdrtools recipe with a Darwin 27 shell workaround
+- [[zig-0.17]] — Zig 0.17 toolchain rebuilt by its own stage3 compiler
 
 ## Overlay-only ports
 
