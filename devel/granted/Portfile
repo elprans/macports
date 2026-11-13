@@ -2,8 +2,8 @@
 
 PortSystem          1.0
 
-version             0.39.0
-revision            1
+version             0.40.0
+revision            0
 
 PortGroup           golang 1.0
 
@@ -51,9 +51,9 @@ build.args          cmd/${name}/main.go
 use_parallel_build  no
 
 checksums           ${distname}${extract.suffix} \
-                        rmd160  f6affdb1ec7606c20f02a6231c53df2b6a831f5f \
-                        sha256  6f9a4b38ffac2da32d7f6c5d225aca2f799d1f74aadd3783a873ff5d98b94144 \
-                        size    850475
+                        rmd160  e41b6a1faa634c8c6907708abbe7a754c934184e \
+                        sha256  93170305101876b6508f79f84f8a998f97ed7ffb9ec11d363088875297b00f4e \
+                        size    850457
 
 github.tarball_from archive
 
