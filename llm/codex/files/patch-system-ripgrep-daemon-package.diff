@@ -1,24 +1,30 @@
 diff --git a/codex-rs/app-server-daemon/src/prepare_install.rs b/codex-rs/app-server-daemon/src/prepare_install.rs
-index 3b09a604db..62b0ded190 100644
+index ef09b6dab1..cb5f156088 100644
 --- a/codex-rs/app-server-daemon/src/prepare_install.rs
 +++ b/codex-rs/app-server-daemon/src/prepare_install.rs
-@@ -442,11 +442,6 @@ fn validate_package(root: &Path) -> Result<()> {
-         } else {
-             "bin/codex-code-mode-host"
-         },
+@@ -511,16 +511,7 @@ fn validate_package(root: &Path, entrypoint: &str) -> Result<()> {
+         "codex-code-mode-host"
+     });
+     let code_mode_host = code_mode_host.to_string_lossy();
+-    let mut names = vec![
+-        "codex-package.json",
+-        entrypoint,
+-        code_mode_host.as_ref(),
 -        if cfg!(windows) {
 -            "codex-path/rg.exe"
 -        } else {
 -            "codex-path/rg"
 -        },
-     ];
+-    ];
++    let mut names = vec!["codex-package.json", entrypoint, code_mode_host.as_ref()];
      if cfg!(windows) {
          names.extend([
+             "codex-resources/codex-command-runner.exe",
 diff --git a/codex-rs/app-server-daemon/src/prepare_install_tests.rs b/codex-rs/app-server-daemon/src/prepare_install_tests.rs
-index eaa89527c7..9704298282 100644
+index 9180bf6bc1..9b123f70d5 100644
 --- a/codex-rs/app-server-daemon/src/prepare_install_tests.rs
 +++ b/codex-rs/app-server-daemon/src/prepare_install_tests.rs
-@@ -102,6 +102,29 @@ async fn incomplete_source_fails_without_selecting_it() {
+@@ -175,6 +175,29 @@ async fn incomplete_source_fails_without_selecting_it() {
      assert!(!home.join("packages/app-server-daemon/current").exists());
  }
  
@@ -41,7 +47,7 @@ index eaa89527c7..9704298282 100644
 +    .expect("seed package without bundled ripgrep");
 +    let selected = std::fs::canonicalize(home.join("packages/app-server-daemon/current"))
 +        .expect("selected release");
-+    assert!(validate_package(&selected).is_ok());
++    assert!(validate_package(&selected, "bin/codex").is_ok());
 +    assert!(!selected.join("codex-path/rg").exists());
 +}
 +

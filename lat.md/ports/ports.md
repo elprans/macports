@@ -52,7 +52,7 @@ These ports take precedence over an existing MacPorts port and must be reviewed 
 - [[gobject-introspection]] — Stale revision of the same 1.86.0 release
 - [[freerdp]] — Newer FreeRDP with local SDL3 display-geometry fixes
 - [[glib2]] — Older GLib point release lacking later MacPorts maintenance
-- [[codex]] — Newer Codex with signing, V8 assets, and local feature patches
+- [[codex]] — Codex with signing, V8 assets, and local feature patches
 - [[opencode]] — Straightforward older OpenCode pin
 - [[sccache]] — Newer sccache release with regenerated offline Cargo sources
 - [[cdrtools]] — Default cdrtools recipe with a Darwin 27 shell workaround

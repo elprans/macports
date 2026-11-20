@@ -1,5 +1,5 @@
 diff --git a/codex-rs/core/src/tools/handlers/request_user_input_async.rs b/codex-rs/core/src/tools/handlers/request_user_input_async.rs
-index da153dcd59..a21f4d9854 100644
+index 17309c5041..7c930b377f 100644
 --- a/codex-rs/core/src/tools/handlers/request_user_input_async.rs
 +++ b/codex-rs/core/src/tools/handlers/request_user_input_async.rs
 @@ -6,12 +6,10 @@ use crate::tools::context::boxed_tool_output;
@@ -18,7 +18,7 @@ index da153dcd59..a21f4d9854 100644
  use codex_tools::JsonSchema;
  use codex_tools::ResponsesApiTool;
  use codex_tools::ToolName;
-@@ -109,40 +107,63 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputAsyncHandler {
+@@ -109,41 +107,63 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputAsyncHandler {
                      "questions must not be empty".to_string(),
                  ));
              }
@@ -60,6 +60,7 @@ index da153dcd59..a21f4d9854 100644
              }
  
 -            let item = TurnItem::AgentMessage(AgentMessageItem {
+-                moderation: None,
 -                id: call_id,
 -                content: vec![AgentMessageContent::Text {
 -                    text: messages.join("\n\n"),
@@ -101,10 +102,10 @@ index da153dcd59..a21f4d9854 100644
              )))
          })
 diff --git a/codex-rs/core/src/tools/spec_plan.rs b/codex-rs/core/src/tools/spec_plan.rs
-index 7e2213456d..004c4a094b 100644
+index a5851263d2..b4160cd0bb 100644
 --- a/codex-rs/core/src/tools/spec_plan.rs
 +++ b/codex-rs/core/src/tools/spec_plan.rs
-@@ -1266,8 +1266,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
+@@ -1390,8 +1390,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, registry: &mut Tool
          let model_messages = ResolvedModelMessages::from_model(context.model_info);
          registry.add_with_exposure(
              RequestUserInputAsyncHandler {
@@ -115,10 +116,10 @@ index 7e2213456d..004c4a094b 100644
                  parameters: model_messages
                      .request_user_input_async_parameters_override()
 diff --git a/codex-rs/core/tests/suite/request_user_input_async.rs b/codex-rs/core/tests/suite/request_user_input_async.rs
-index 9dfcc6b749..eccba02183 100644
+index 81792d8429..8e619953a6 100644
 --- a/codex-rs/core/tests/suite/request_user_input_async.rs
 +++ b/codex-rs/core/tests/suite/request_user_input_async.rs
-@@ -5,7 +5,6 @@ use codex_features::Feature;
+@@ -6,7 +6,6 @@ use codex_features::Feature;
  use codex_protocol::items::AgentMessageContent;
  use codex_protocol::items::AgentMessageDelivery;
  use codex_protocol::items::AgentMessageItem;
@@ -126,7 +127,7 @@ index 9dfcc6b749..eccba02183 100644
  use codex_protocol::items::TurnItem;
  use codex_protocol::models::MessagePhase;
  use codex_protocol::openai_models::ReasoningEffort;
-@@ -14,8 +13,11 @@ use codex_protocol::openai_models::ToolMessage;
+@@ -15,8 +14,11 @@ use codex_protocol::openai_models::ToolMessage;
  use codex_protocol::openai_models::ToolMessages;
  use codex_protocol::openai_models::ToolMode;
  use codex_protocol::protocol::EventMsg;
@@ -138,15 +139,15 @@ index 9dfcc6b749..eccba02183 100644
  use codex_protocol::user_input::UserInput;
  use core_test_support::responses::ev_assistant_message;
  use core_test_support::responses::ev_completed;
-@@ -31,6 +33,7 @@ use core_test_support::wait_for_event;
+@@ -32,6 +34,7 @@ use core_test_support::wait_for_event;
  use core_test_support::wait_for_event_match;
  use pretty_assertions::assert_eq;
  use serde_json::json;
 +use std::collections::HashMap;
  use test_case::test_case;
  
- #[test_case(SessionSource::Exec, false, false; "root_without_tool")]
-@@ -373,7 +376,7 @@ const CATALOG_ASYNC_PARAMETERS: &str = r#"{
+ enum ThreadKind {
+@@ -459,7 +462,7 @@ const CATALOG_ASYNC_PARAMETERS: &str = r#"{
  #[test_case(Some(ToolMessages { send_user_message_async: Some(ToolMessage { parameters: Some(String::new()), ..Default::default() }), ..Default::default() }), "send_user_message_async", None; "empty_parameters_fallback")]
  #[test_case(Some(ToolMessages { send_user_message_async: Some(ToolMessage { description: Some("Catalog async message description.".to_string()), parameters: Some(r#"{"type":"object","properties":{"questions":{"type":"unsupported"}}}"#.to_string()) }), ..Default::default() }), "send_user_message_async", None; "invalid_parameters_preserve_description")]
  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -155,7 +156,7 @@ index 9dfcc6b749..eccba02183 100644
      tool_messages: Option<ToolMessages>,
      catalog_tool_name: &'static str,
      expected_parameters: Option<&'static str>,
-@@ -382,18 +385,6 @@ async fn request_user_input_async_emits_item_and_does_not_end_the_turn(
+@@ -468,18 +471,6 @@ async fn request_user_input_async_emits_item_and_does_not_end_the_turn(
  
      const CALL_ID: &str = "async-message-call";
      const TITLE: &str = "Which environment should I use?";
@@ -174,7 +175,7 @@ index 9dfcc6b749..eccba02183 100644
  
      let server = start_mock_server().await;
      let responses = mount_sse_sequence(
-@@ -421,14 +412,7 @@ async fn request_user_input_async_emits_item_and_does_not_end_the_turn(
+@@ -507,14 +498,7 @@ async fn request_user_input_async_emits_item_and_does_not_end_the_turn(
          ],
      )
      .await;
@@ -190,7 +191,7 @@ index 9dfcc6b749..eccba02183 100644
      let test = test_codex()
          .with_model_info_override("gpt-5.2", move |model| {
              model.tool_mode = Some(ToolMode::CodeModeOnly);
-@@ -454,50 +438,46 @@ async fn request_user_input_async_emits_item_and_does_not_end_the_turn(
+@@ -540,51 +524,46 @@ async fn request_user_input_async_emits_item_and_does_not_end_the_turn(
          }]))
          .await?;
  
@@ -218,6 +219,7 @@ index 9dfcc6b749..eccba02183 100644
      assert_eq!(
 -        serde_json::to_value(&started)?,
 -        serde_json::to_value(AgentMessageItem {
+-            moderation: None,
 -            id: CALL_ID.to_string(),
 -            content: vec![AgentMessageContent::Text {
 -                text: MESSAGE.to_string(),
@@ -276,7 +278,7 @@ index 9dfcc6b749..eccba02183 100644
  
      wait_for_event(test.codex.as_ref(), |event| {
          matches!(event, EventMsg::TurnComplete(_))
-@@ -541,7 +521,7 @@ async fn request_user_input_async_emits_item_and_does_not_end_the_turn(
+@@ -628,7 +607,7 @@ async fn request_user_input_async_emits_item_and_does_not_end_the_turn(
      }
      assert_eq!(
          requests[1].function_call_output_text(CALL_ID),

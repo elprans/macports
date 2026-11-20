@@ -1,30 +1,28 @@
 # codex
 
-The [Portfile](../../llm/codex/Portfile) packages Codex 0.162.1 with local macOS integration and nine patches beyond the default MacPorts recipe.
+The [Portfile](../../llm/codex/Portfile) packages Codex 0.170.0 with local macOS integration and six patches beyond the default MacPorts recipe.
 
 ## Difference from MacPorts
 
-The default tree is at 0.160.0. The overlay advances Codex to 0.162.1 and adds local signing, optional sccache, conservative build resource controls, eight feature patches, and a Windows compatibility patch.
+The overlay packages Codex 0.170.0 with local signing, conservative build resource controls, and six feature patches.
 
-It signs `codex` and `codex-code-mode-host` with a stable local identity, hardened runtime, and dylib-loading entitlements. A `libexec/codex` package holds both binaries and a manifest; symlinks expose the commands in `bin`. The ripgrep port supplies search externally.
+It signs the CLI, code-mode host, and standalone executor with a stable local identity, hardened runtime, and dylib-loading entitlements. Only the CLI and code-mode host receive JIT entitlements. A `libexec/codex` package holds the binaries and a manifest; symlinks expose the commands in `bin`. The ripgrep port supplies search externally.
+
+Unlike the default port, this overlay builds only those three binaries; it does not install a voice host or depend on GStreamer.
 
 The package layout identifies the shipped CLI without bundling ripgrep. The daemon runs that executable directly instead of copying it into managed releases; it replaces an older managed server when the PID record names a different executable path. Legacy managed installs keep their original selection behavior.
 
 Automatic daemon updates are off by default. Packaged CLIs stop the updater even if settings explicitly enable it; upgrading the port, not the daemon's release directory, changes the running app server. A separate patch lets daemon package validation accept system ripgrep, which the runtime discovers through `PATH`.
 
-The build uses Codex-published V8 pointer-compression and sandbox assets, optional sccache, a 25.6 GB per-job memory estimate, and no parallel build. Crate checksums live in a separate Tcl file to keep the Portfile maintainable.
+The build uses Codex-published V8 pointer-compression and sandbox assets, a 25.6 GB per-job memory estimate, and no parallel build. The port leaves Rust compiler-wrapper selection to Cargo configuration. Crate checksums live in a separate Tcl file to keep the Portfile maintainable.
 
-The Windows compatibility patch follows the upstream network-policy helper rename so the source compiles; upstream now provides the ChatGPT crate's recursion limit.
+The Unix-socket patch also updates the Windows caller of its renamed network-policy helper; this compatibility adjustment is part of the same commit, not a separate patch. Upstream supplies the ChatGPT crate's recursion limit and removes the generic long-thread compaction warning.
 
 ## Local features
 
-Eight local patches add keyring fallback, cost accounting, sandbox socket access, synchronous follow-ups, warning removal, system ripgrep, and shipped-binary daemon startup.
+Six local patches add keyring fallback, cost accounting, sandbox socket access, synchronous follow-ups, system ripgrep, and shipped-binary daemon startup.
 
 The catalog-advertised asynchronous question tool uses [[codex:codex-rs/core/src/tools/handlers/request_user_input_async.rs#RequestUserInputAsyncHandler|the blocking user-input path]]. The TUI shows a question prompt immediately, and the active turn waits for the answers as a tool result instead of retaining hidden queued follow-ups.
-
-Successful local compaction still emits its compaction item and updates usage, but [[codex:codex-rs/core/src/compact.rs#run_compact_task_inner_impl|the compaction path]] no longer emits the generic long-thread warning.
-
-With `allow_local_binding`, restricted macOS sessions can bind IP sockets and exchange loopback traffic, including through `sendfile`, without receiving blanket outbound Internet access.
 
 Restricted sessions retain configured Unix-socket allowlists when the managed TCP proxy is disabled. Seatbelt merges, canonicalizes, and deduplicates all socket grants without starting a proxy or granting TCP/IP access; allow-all dominates.
 
@@ -32,9 +30,13 @@ Keyring fallback extends [[codex:codex-rs/model-provider-info/src/lib.rs#ModelPr
 
 Cost tracking treats upstream `usage_metadata.amount` as authoritative. If Vercel AI Gateway omits it, Codex authenticates `GET /v1/generation?id=...` and retries after 5, 15, and 60 seconds for the settled `total_cost`.
 
+Codex recognizes Gateway by the base URL host `ai-gateway.vercel.sh`. A provider's `vercel_ai_gateway` setting overrides that check, so a proxy that forwards to Gateway under another host, such as a loopback proxy that adds the key, still settles generation costs.
+
 Gateway WebSocket responses expose provider response IDs rather than their billing generation IDs, so this lookup cannot settle their costs. Leaving WebSockets disabled in the provider configuration uses the HTTP path for cost attribution.
 
 Totals use fixed-point USD micros and persist total, post-fork incremental cost, and completeness with token-count rollout events. They flow through [[codex:codex-rs/app-server-protocol/src/protocol/v2/thread.rs#ThreadTokenUsage]] into the footer, title, status line, `/status`, and exit summary without requiring backend usage access.
+
+Stable and experimental protocol exports include the same local cost field; generated TypeScript, JSON schemas, and precomputed bundles stay aligned with the protocol types.
 
 The `/cost` command and status surfaces read project totals from one indexed SQLite aggregate and never scan rollout JSONL synchronously. If SQLite is unavailable, cost fails immediately instead of falling back to rollout parsing.
 
@@ -52,10 +54,22 @@ Project aggregation counts each root thread's total and each fork's post-fork in
 
 Dollar displays round fixed-point micros to cents and use Codex's locale-aware integer grouping helper. The exit summary adds `Cost` after token usage, and a thread with no observed charge displays `$0.00` rather than `unavailable`.
 
+## Sandbox networking
+
+The port retains upstream's destination-scoped Seatbelt network grants and native macOS proxy resolver; it does not carry the old sendfile grant or a separate DNS refresh patch.
+
+Apple's [sendfile implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_syscalls.c) calls the socket-send authorization hook without a destination address. A remote-loopback filter therefore cannot authorize that call; granting outbound access by local endpoint also permits direct TCP/UDP egress and is not a sound substitute.
+
+[[codex:codex-rs/sandboxing/src/seatbelt.rs#dynamic_network_policy_for_network|The network policy]] preserves loopback connect, bind, and buffered transfers when local binding is enabled, while [[codex:codex-rs/sandboxing/src/seatbelt_network_tests.rs#managed_local_binding_does_not_allow_external_dns|the upstream regression]] requires direct external DNS to remain denied. [[codex:codex-rs/sandboxing/src/seatbelt_network_tests.rs#managed_local_binding_supports_buffered_sendfile_fallback|The transfer regression]] verifies that a denied sendfile call can be followed by a successful buffered transfer. Applications must implement that fallback themselves; Codex does not intercept their syscalls.
+
+[[codex:codex-rs/network-proxy/src/connect_policy.rs#TargetCheckedTcpConnector|The upstream connector]] uses [[codex:codex-rs/network-proxy/src/system_dns.rs#SystemDnsResolver|the native resolver]] for direct destinations and upstream proxies. Lookups consult macOS on each connection, preserving VPN and supplemental DNS configuration without a process-lifetime resolver snapshot. Host authorization still precedes DNS lookup, and resolved-address policy checks remain active.
+
 ## Version bumps
 
-Following the overlay-wide [[ports#Patch maintenance|patch-maintenance rule]], every Codex version bump requires semantically rerolling its local patches against the new upstream revision in `~/dev/mirrors/codex`.
+Following the overlay-wide [[ports#Patch maintenance|patch-maintenance rule]], every Codex version bump requires semantically rerolling its local patches against the new upstream revision in `/Volumes/Source/mirrors/codex`.
 
-Review upstream changes before editing: remove behavior now supplied upstream, adapt local behavior to new native abstractions, and preserve the desired end state instead of replaying old hunks. Build in the mirror to reuse its Rust cache, then export the reviewed diff into the port.
+The `~/dev/mirrors/codex` mount is read-only and shared with the Linux build host. Import prepared commits from it into the writable macOS checkout above. Build there using the existing Cargo configuration for kache; leave the Rust compiler wrapper to that configuration.
+
+Review upstream changes before editing: remove behavior now supplied upstream, adapt local behavior to new native abstractions, and preserve the desired end state instead of replaying old hunks. Build in the writable mirror to reuse its Rust cache, then export the reviewed diff into the port.
 
 Run the resulting Portfile through the exact [[ports#Agent maintenance commands|agent maintenance commands]] authorized for Codex; phase-specific commands isolate failures before the final source-only upgrade.

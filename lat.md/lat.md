@@ -15,7 +15,7 @@ lat:
       strategy: fetch
     codex:
       repo: https://github.com/openai/codex
-      commit: dfc388265f1f16ae4d7927f64e39759e3f0e171f
+      commit: 63aee5e957e825b273f662e38a0b06331c5c6ff7
       strategy: fetch
     freerdp:
       repo: https://github.com/FreeRDP/FreeRDP

@@ -5,7 +5,7 @@ PortGroup           app 1.1
 PortGroup           cargo 1.0
 PortGroup           github 1.0
 
-github.setup        openai codex 0.162.1 rust-v
+github.setup        openai codex 0.170.0 rust-v
 github.tarball_from archive
 revision            0
 
@@ -34,9 +34,9 @@ long_description    Codex CLI is OpenAI’s coding agent that you can run locall
                     It can read, change, and run code on your machine in the selected directory.
 
 checksums           ${distname}${extract.suffix} \
-                    rmd160  de29ed033e791ba72ba5c67f0151c388350b898d \
-                    sha256  e709bda93494c000a69d4c07a85a1975ce433f5541e737d1a5feddd399c97c60 \
-                    size    17186781
+                    rmd160  7641a323109bd004f1b933540e170b7c3a7c296f \
+                    sha256  1e8317c4c63554650c74043e1e1dd088f3aba36241d5726e29df83ee5e8e0f92 \
+                    size    20246531
 
 # Load the crate list before expanding ${distpath} below. The Rust PortGroup
 # switches dist_subdir to cargo-crates when cargo.crates is nonempty.
@@ -45,24 +45,24 @@ source ${filespath}/cargo-crates.tcl
 # Codex enables V8 pointer compression and sandboxing. rusty_v8's own release
 # does not publish that archive profile for macOS, so use the matching assets
 # published with Codex instead of letting the build script request a 404 URL.
-set v8_version       150.4.0
+set v8_version       152.2.0
 set v8_tag           rusty-v8-v${v8_version}
 if {${build_arch} eq "arm64"} {
     set v8_target    aarch64-apple-darwin
     set v8_archive_rmd160 \
-                    a6dd84c7334e3fc26d095b609c243d2a16677ac5
+                    02ee9de6d93bf92f4a011ffc3c5e768cd43296c1
     set v8_archive_sha256 \
-                    00adbb48798848c77550441c68673a5e8529b8e1b73eabcdee232cb39b40f4a1
+                    feab9ae0384bebaa99c1d000654462c9d42123d587185c7876aaeef7d76ff749
     set v8_archive_size \
-                    23542428
+                    24581993
 } else {
     set v8_target    x86_64-apple-darwin
     set v8_archive_rmd160 \
-                    5a621ea71499bec9bd88ec40c33a94355121ad1c
+                    41e5fa66e7904b9eb8d653023fe039b0e3d29eef
     set v8_archive_sha256 \
-                    e0d9bb64e8b3a034c2930c83972f3f35760211148342fa0407b38250ef330856
+                    bfe19d9b633b61d99780ece89690427fef4b985c6b4196536eaf94571166fc24
     set v8_archive_size \
-                    24242168
+                    25160161
 }
 set v8_archive      librusty_v8_ptrcomp_sandbox_release_${v8_target}.a.gz
 set v8_binding      src_binding_ptrcomp_sandbox_release_${v8_target}.rs
@@ -78,9 +78,9 @@ checksums-append    ${v8_archive_dist} \
                     sha256  ${v8_archive_sha256} \
                     size    ${v8_archive_size} \
                     ${v8_binding_dist} \
-                    rmd160  b0f1ec002f41b4e9c0288d9073cc47b91cfc53d1 \
-                    sha256  ca5adf0cf89c9a70ad460ae73648b2fe89b74aa113b3cb7f757b6a02b758394f \
-                    size    39895
+                    rmd160  3a7cb8792621ccdab1f0ec9c7709f18ee868f735 \
+                    sha256  b9d5652ebca515eb2bf4c2ee4a6551b2567117b5aa720f430d2032616dd7e3b5 \
+                    size    40056
 
 # These are build inputs, not source archives.
 extract.only        ${distname}${extract.suffix}
@@ -95,16 +95,6 @@ cargo.offline_cmd
 rust::append_envs    CARGO_NET_GIT_FETCH_WITH_CLI=true
 rust::append_envs    RUSTY_V8_ARCHIVE=${distpath}/${v8_archive_dist}
 rust::append_envs    RUSTY_V8_SRC_BINDING_PATH=${distpath}/${v8_binding_dist}
-
-# Mirror the existing WIP sccache integration sketched in the Rust PortGroups
-# so this can be dropped cleanly if it becomes first-class in MacPorts base.
-if {[tbool configure.ccache]} {
-    set sccache_dir [file join ${ccache_dir} sccache]
-    depends_build-append port:sccache
-    rust::append_envs    RUSTC_WRAPPER=${prefix}/bin/sccache
-    rust::append_envs    SCCACHE_CACHE_SIZE=${ccache_size}
-    rust::append_envs    SCCACHE_DIR=${sccache_dir}
-}
 
 # https://github.com/openai/codex/issues/16017
 # https://trac.macports.org/ticket/73569
@@ -122,16 +112,13 @@ patch.dir           ${workpath}/${source_root}
 patchfiles          patch-keyring-provider-auth-fallback.diff \
                     patch-provider-reported-thread-cost.diff \
                     patch-sandbox-unix-sockets.diff \
-                    patch-sandbox-local-binding.diff \
-                    patch-windows-network-policy-helper.diff \
                     patch-sync-followup-questions.diff \
-                    patch-remove-long-thread-warning.diff \
                     patch-system-ripgrep-daemon-package.diff \
                     patch-use-shipped-app-server.diff
 
 # Keep the entrypoint and its code-mode helper in one package directory so the
 # daemon can run the shipped executable directly and find its helper.
-set codex_binaries    {codex codex-code-mode-host}
+set codex_binaries    {codex codex-code-mode-host codex-exec-server}
 
 # Only build the binaries we install; a bare workspace build would also
 # compile dozens of test-client and dev-tool bin targets.
@@ -141,11 +128,15 @@ foreach binary ${codex_binaries} {
 
 post-build {
     set signing_identity [lindex ${app.signing_identity} 0]
-    set signing_args ${app.signing_args}
-    if {${app.signing_entitlements} ne ""} {
-        set signing_args "--entitlements \"${app.signing_entitlements}\" ${signing_args}"
-    }
     foreach binary ${codex_binaries} {
+        set signing_args ${app.signing_args}
+        set entitlements ${app.signing_entitlements}
+        if {${binary} eq "codex-exec-server"} {
+            set entitlements ${filespath}/codex-exec-server-entitlements.plist
+        }
+        if {${entitlements} ne ""} {
+            set signing_args "--entitlements \"${entitlements}\" ${signing_args}"
+        }
         system -W ${worksrcpath} \
             "/usr/bin/codesign --sign \"${signing_identity}\" ${signing_args} --identifier org.macports.${binary} \"target/[cargo.rust_platform]/release/${binary}\""
     }
@@ -164,7 +155,7 @@ destroot {
     }
     set manifest [open ${package_root}/codex-package.json w]
     puts ${manifest} [format \
-        {{"layoutVersion":1,"version":"%s","target":"%s","variant":"codex","entrypoint":"bin/codex","resourcesDir":"codex-resources"}} \
+        {{"layoutVersion":1,"version":"%s","target":"%s","variant":"codex","entrypoint":"bin/codex","execServer":"bin/codex-exec-server","resourcesDir":"codex-resources"}} \
         ${version} ${v8_target}]
     close ${manifest}
 }
