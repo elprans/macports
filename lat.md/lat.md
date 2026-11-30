@@ -30,3 +30,4 @@ This graph describes why each port exists in the local overlay and how it differ
 
 - [[ports]] — Inventory and per-port design notes
 - [[commits]] — Repository commit scope and message requirements
+- [[style]] — How comments, Lat sections and commit messages are written

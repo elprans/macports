@@ -2,6 +2,8 @@
 
 Commits must preserve a reviewable change and enough intent for a future maintainer to understand why it exists.
 
+This file sets commit scope and format; [[style#Commit Messages]] sets what a message says.
+
 ## Change scope
 
 Each commit should be a coherent change that can be reviewed and understood on its own.
