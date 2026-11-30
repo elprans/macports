@@ -1,0 +1,1292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Wed, 18 Nov 2026 17:59:16 +0000
+Subject: [PATCH] Compress unshared Btrfs and APFS outputs before storing
+ clones
+
+Opt-in [cache] store_compression rewrites a fresh output through the
+filesystem's compression before the store clones it, so the build tree
+and the store share compressed data: Btrfs zstd, zlib or lzo, or APFS
+decmpfs.
+
+Outputs above [cache] store_compression_max_size, 1 MiB unless set, are
+stored uncompressed; `unlimited` compresses every size. Btrfs compresses
+in extents of at most 128 KiB, and a reflink holds both files' locks
+while it copies every extent reference: a compressed 55 MB rlib has
+over 400 extents, and thirteen parallel builds restoring it queued on
+the store's copy for 14 ms each, against 0.2 ms uncompressed.
+
+On APFS, decmpfs rewrites an output as a transparently compressed file
+through the `decmpfs` crate, and a later clonefile(2) shares the
+compressed data. Every decmpfs release pins a libc older than tokio
+needs, and Cargo resolves macOS and optional dependencies on every
+platform, so the APFS path is built only with `--cfg kache_decmpfs` and
+a macOS `decmpfs = "0.1.5"` dependency added to kache-fs. Without them,
+`decmpfs` is accepted and outputs are stored as written.
+---
+ crates/kache-config/src/config.rs       |  72 ++++++++++
+ crates/kache-config/src/config/tests.rs |  79 +++++++++++
+ crates/kache-core/src/store_config.rs   | 176 ++++++++++++++++++++++++
+ crates/kache-fs/Cargo.toml              |   4 +
+ crates/kache-fs/src/apfs_compress.rs    | 144 +++++++++++++++++++
+ crates/kache-fs/src/compress.rs         | 158 +++++++++++++++++++++
+ crates/kache-fs/src/lib.rs              |   7 +
+ crates/kache-fs/src/linux.rs            | 127 +++++++++++++++++
+ crates/kache-store/src/store.rs         |  36 +++++
+ crates/kache-store/src/store/tests.rs   |   1 +
+ src/cli/tests.rs                        |   1 +
+ src/compiler_store.rs                   |   1 +
+ src/config_tui.rs                       |   3 +
+ src/daemon/tests.rs                     |   1 +
+ src/fallback_planner.rs                 |   1 +
+ src/remote_layout.rs                    |   4 +
+ src/remote_plan.rs                      |   1 +
+ src/report/tests.rs                     |   8 ++
+ src/test_support.rs                     |   1 +
+ src/tui/tests.rs                        |   1 +
+ 20 files changed, 826 insertions(+)
+ create mode 100644 crates/kache-fs/src/apfs_compress.rs
+ create mode 100644 crates/kache-fs/src/compress.rs
+
+diff --git a/crates/kache-config/src/config.rs b/crates/kache-config/src/config.rs
+index 7becd608..f38a3bfe 100644
+--- a/crates/kache-config/src/config.rs
++++ b/crates/kache-config/src/config.rs
+@@ -561,6 +561,15 @@ pub struct Config {
+     /// `[cache] deferred_durability = false` flushes every entry inside the
+     /// compile or download that stored it.
+     pub deferred_durability: bool,
++    /// Filesystem compression for outputs entering the local store: Btrfs
++    /// `zstd`, `zlib` or `lzo`, APFS `decmpfs`, or off (default). Set via
++    /// `KACHE_STORE_COMPRESSION` or `[cache] store_compression`; the level via
++    /// `KACHE_STORE_COMPRESSION_LEVEL` or `[cache] store_compression_level`
++    /// (zstd -15..=15, default 3; zlib 1..=9, default 3; lzo and decmpfs have
++    /// none). Outputs above `KACHE_STORE_COMPRESSION_MAX_SIZE` or `[cache]
++    /// store_compression_max_size` (default 1 MiB, or `unlimited`) are stored
++    /// uncompressed, so that restoring them stays fast.
++    pub store_compression: Option<kache_core::store_config::StoreCompression>,
+     /// Local index policy: `auto` (default), `conservative`, or `off`.
+     /// Auto currently resolves to conservative (WAL + NORMAL). Off disables
+     /// index fsync and must be selected explicitly for disposable storage.
+@@ -1042,6 +1051,12 @@ pub struct CacheFileConfig {
+     pub out_dir_alias_root: Option<String>,
+     /// Deferred store flush toggle. See [`Config::deferred_durability`].
+     pub deferred_durability: Option<bool>,
++    /// Store compression algorithm. See [`Config::store_compression`].
++    pub store_compression: Option<String>,
++    /// Store compression level. See [`Config::store_compression`].
++    pub store_compression_level: Option<i64>,
++    /// Largest output compressed. See [`Config::store_compression`].
++    pub store_compression_max_size: Option<String>,
+     /// Local index policy. See [`Config::index_mode`].
+     pub index_mode: Option<String>,
+     /// Daemon hand-off toggle. See [`Config::daemon_publish`].
+@@ -1522,6 +1537,9 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
+     "KACHE_OUT_DIR_ALIAS",
+     "KACHE_OUT_DIR_ALIAS_ROOT",
+     "KACHE_DEFERRED_DURABILITY",
++    "KACHE_STORE_COMPRESSION",
++    "KACHE_STORE_COMPRESSION_LEVEL",
++    "KACHE_STORE_COMPRESSION_MAX_SIZE",
+     "KACHE_INDEX_MODE",
+     "KACHE_AUTO_GC",
+     "KACHE_INDEX_AUTO_COMPACT",
+@@ -1654,6 +1672,15 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
+     ("KACHE_OUT_DIR_ALIAS", "cache.out_dir_alias"),
+     ("KACHE_OUT_DIR_ALIAS_ROOT", "cache.out_dir_alias_root"),
+     ("KACHE_DEFERRED_DURABILITY", "cache.deferred_durability"),
++    ("KACHE_STORE_COMPRESSION", "cache.store_compression"),
++    (
++        "KACHE_STORE_COMPRESSION_LEVEL",
++        "cache.store_compression_level",
++    ),
++    (
++        "KACHE_STORE_COMPRESSION_MAX_SIZE",
++        "cache.store_compression_max_size",
++    ),
+     ("KACHE_INDEX_MODE", "cache.index_mode"),
+     ("KACHE_DAEMON_PUBLISH", "cache.daemon_publish"),
+     ("KACHE_NATIVE_RUNTIME_WARMUP", "cache.native_runtime_warmup"),
+@@ -2530,6 +2557,7 @@ impl Config {
+             );
+         }
+         let deferred_durability = Self::deferred_durability_enabled_for(invocation, &file_config);
++        let store_compression = Self::store_compression_for(invocation, &file_config)?;
+         let index_mode = Self::index_mode_for(invocation, &file_config);
+         let daemon_publish = Self::daemon_publish_enabled_for(invocation, &file_config);
+         let native_runtime_warmup =
+@@ -2690,6 +2718,7 @@ impl Config {
+             out_dir_alias,
+             out_dir_alias_root,
+             deferred_durability,
++            store_compression,
+             index_mode,
+             daemon_publish,
+             native_runtime_warmup,
+@@ -3505,6 +3534,48 @@ impl Config {
+             .unwrap_or(true)
+     }
+ 
++    /// `KACHE_STORE_COMPRESSION[_LEVEL]` (env wins), else the `[cache]`
++    /// keys. See [`Config::store_compression`].
++    fn store_compression_for(
++        invocation: &InvocationEnv,
++        file_config: &Result<FileConfig>,
++    ) -> Result<Option<kache_core::store_config::StoreCompression>> {
++        let ignore_env = Self::ignore_env_enabled(file_config);
++        let cache = file_config.as_ref().ok().and_then(|c| c.cache.as_ref());
++        let algorithm = env_or_ignored_for(invocation, "KACHE_STORE_COMPRESSION", ignore_env)
++            .ok()
++            .or_else(|| cache.and_then(|c| c.store_compression.clone()));
++        let Some(algorithm) = algorithm else {
++            return Ok(None);
++        };
++        let level =
++            match env_or_ignored_for(invocation, "KACHE_STORE_COMPRESSION_LEVEL", ignore_env) {
++                Ok(value) if !value.trim().is_empty() => {
++                    Some(value.trim().parse::<i64>().map_err(|_| {
++                        anyhow::anyhow!("KACHE_STORE_COMPRESSION_LEVEL must be an integer")
++                    })?)
++                }
++                _ => cache.and_then(|c| c.store_compression_level),
++            };
++        let Some(mut compression) =
++            kache_core::store_config::StoreCompression::parse(&algorithm, level)
++                .map_err(|error| anyhow::anyhow!("cache.store_compression: {error}"))?
++        else {
++            return Ok(None);
++        };
++        let max_size =
++            env_or_ignored_for(invocation, "KACHE_STORE_COMPRESSION_MAX_SIZE", ignore_env)
++                .ok()
++                .filter(|value| !value.trim().is_empty())
++                .or_else(|| cache.and_then(|c| c.store_compression_max_size.clone()));
++        if let Some(max_size) = max_size {
++            compression.max_bytes =
++                kache_core::store_config::StoreCompression::parse_max_size(&max_size, parse_size)
++                    .map_err(|error| anyhow::anyhow!("cache.store_compression_max_size: {error}"))?;
++        }
++        Ok(Some(compression))
++    }
++
+     /// `KACHE_INDEX_MODE` (env wins), else `[cache] index_mode`,
+     /// else `auto`. See [`Config::index_mode`].
+     fn index_mode_for(invocation: &InvocationEnv, file_config: &Result<FileConfig>) -> IndexMode {
+@@ -5693,6 +5764,7 @@ impl From<&Config> for kache_core::store_config::Config {
+             upload_spool_max_jobs: UPLOAD_SPOOL_MAX_JOBS,
+             deferred_durability: config.deferred_durability,
+             index_mode: config.index_mode,
++            store_compression: config.store_compression,
+         }
+     }
+ }
+diff --git a/crates/kache-config/src/config/tests.rs b/crates/kache-config/src/config/tests.rs
+index b8f55d1a..16ccbb27 100644
+--- a/crates/kache-config/src/config/tests.rs
++++ b/crates/kache-config/src/config/tests.rs
+@@ -2961,6 +2961,75 @@ fn deferred_durability_is_on_unless_switched_off() {
+     unsafe { std::env::remove_var("KACHE_DEFERRED_DURABILITY") };
+ }
+ 
++#[test]
++fn store_compression_is_off_unless_configured_and_env_wins() {
++    use kache_core::store_config::{StoreCompression, StoreCompressionAlgorithm};
++    let _lock = config_path_lock();
++    let zstd = |level| {
++        Some(StoreCompression {
++            algorithm: StoreCompressionAlgorithm::Zstd,
++            level: Some(level),
++            max_bytes: kache_core::store_config::DEFAULT_STORE_COMPRESSION_MAX_BYTES,
++        })
++    };
++    let resolve = |file: &str| {
++        let file: Result<FileConfig> = Ok(toml::from_str(file).unwrap());
++        Config::store_compression_for(&InvocationEnv::capture(), &file)
++    };
++    // SAFETY: the process-state lock serialises environment edits.
++    unsafe {
++        std::env::remove_var("KACHE_STORE_COMPRESSION");
++        std::env::remove_var("KACHE_STORE_COMPRESSION_LEVEL");
++        std::env::remove_var("KACHE_STORE_COMPRESSION_MAX_SIZE");
++    }
++    assert_eq!(resolve("").unwrap(), None);
++    assert_eq!(
++        resolve("[cache]\nstore_compression_level = 9\n").unwrap(),
++        None
++    );
++    assert_eq!(
++        resolve("[cache]\nstore_compression = \"zstd\"\n").unwrap(),
++        zstd(3)
++    );
++    let leveled = "[cache]\nstore_compression = \"zstd\"\nstore_compression_level = 7\n";
++    assert_eq!(resolve(leveled).unwrap(), zstd(7));
++    assert!(
++        resolve("[cache]\nstore_compression = \"zstd\"\nstore_compression_level = 99\n").is_err()
++    );
++
++    unsafe { std::env::set_var("KACHE_STORE_COMPRESSION_LEVEL", "1") };
++    assert_eq!(resolve(leveled).unwrap(), zstd(1), "the env level wins");
++    unsafe { std::env::set_var("KACHE_STORE_COMPRESSION_LEVEL", "high") };
++    assert!(resolve(leveled).is_err());
++    unsafe {
++        std::env::remove_var("KACHE_STORE_COMPRESSION_LEVEL");
++        std::env::set_var("KACHE_STORE_COMPRESSION", "off");
++    }
++    assert_eq!(resolve(leveled).unwrap(), None, "the env switch wins");
++    unsafe { std::env::remove_var("KACHE_STORE_COMPRESSION") };
++
++    let max_bytes = |file: &str| {
++        resolve(file)
++            .unwrap()
++            .map(|compression| compression.max_bytes)
++    };
++    let capped = "[cache]\nstore_compression = \"zstd\"\nstore_compression_max_size = \"4MiB\"\n";
++    assert_eq!(max_bytes(capped), Some(4 << 20));
++    assert_eq!(
++        max_bytes(
++            "[cache]\nstore_compression = \"zstd\"\nstore_compression_max_size = \"unlimited\"\n"
++        ),
++        Some(u64::MAX)
++    );
++    assert!(
++        resolve("[cache]\nstore_compression = \"zstd\"\nstore_compression_max_size = \"lots\"\n")
++            .is_err()
++    );
++    unsafe { std::env::set_var("KACHE_STORE_COMPRESSION_MAX_SIZE", "2MiB") };
++    assert_eq!(max_bytes(capped), Some(2 << 20), "the env size wins");
++    unsafe { std::env::remove_var("KACHE_STORE_COMPRESSION_MAX_SIZE") };
++}
++
+ #[test]
+ fn out_dir_alias_root_follows_invocation_file_and_ignore_env() {
+     let tmp = tempfile::tempdir().unwrap();
+@@ -3374,6 +3443,9 @@ fn test_file_config_roundtrip() {
+             out_dir_alias: None,
+             out_dir_alias_root: None,
+             deferred_durability: None,
++            store_compression: None,
++            store_compression_level: None,
++            store_compression_max_size: None,
+             daemon_publish: None,
+             trust_daemon_execution: None,
+             native_runtime_warmup: None,
+@@ -4046,6 +4118,7 @@ fn test_config_store_dir() {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         trust_daemon_execution: false,
+         native_runtime_warmup: true,
+@@ -4148,6 +4221,7 @@ fn test_config_index_db_path() {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         trust_daemon_execution: false,
+         native_runtime_warmup: true,
+@@ -4246,6 +4320,7 @@ fn test_config_event_log_path() {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         trust_daemon_execution: false,
+         native_runtime_warmup: true,
+@@ -4411,6 +4486,7 @@ fn test_config_socket_path() {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         trust_daemon_execution: false,
+         native_runtime_warmup: true,
+@@ -5252,6 +5328,9 @@ fn test_save_and_load_file_config() {
+             out_dir_alias: None,
+             out_dir_alias_root: None,
+             deferred_durability: None,
++            store_compression: None,
++            store_compression_level: None,
++            store_compression_max_size: None,
+             daemon_publish: None,
+             trust_daemon_execution: None,
+             native_runtime_warmup: None,
+diff --git a/crates/kache-core/src/store_config.rs b/crates/kache-core/src/store_config.rs
+index cce9b6c6..21b451b8 100644
+--- a/crates/kache-core/src/store_config.rs
++++ b/crates/kache-core/src/store_config.rs
+@@ -97,6 +97,112 @@ impl ResolvedIndexMode {
+     }
+ }
+ 
++/// Filesystem compression algorithm for outputs entering the store.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum StoreCompressionAlgorithm {
++    Zlib,
++    Lzo,
++    Zstd,
++    /// APFS transparent compression (macOS).
++    Decmpfs,
++}
++
++/// Btrfs's default zstd level, which a directory's `compression=zstd`
++/// property also uses.
++pub const DEFAULT_ZSTD_LEVEL: i8 = 3;
++
++/// The largest output compressed unless `store_compression_max_size` says
++/// otherwise.
++///
++/// Btrfs compresses data in extents of at most 128 KiB, and a reflink locks
++/// both files while it copies every extent reference. A compressed 55 MB
++/// output has over 400 extents and took about 0.6 ms to clone against
++/// 0.05 ms written uncompressed; thirteen builds restoring it at once queued
++/// on the store's copy for 14 ms each, against 0.2 ms. At this size an output
++/// has at most eight compressed extents.
++pub const DEFAULT_STORE_COMPRESSION_MAX_BYTES: u64 = 1024 * 1024;
++
++/// Compression applied to an output before the store shares its extents.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct StoreCompression {
++    pub algorithm: StoreCompressionAlgorithm,
++    /// `None` only for lzo and decmpfs, which have no levels.
++    pub level: Option<i8>,
++    /// Outputs larger than this are stored uncompressed, so that restoring
++    /// them stays fast; `u64::MAX` compresses every size.
++    pub max_bytes: u64,
++}
++
++impl StoreCompression {
++    /// Parse an algorithm name and optional level, applying the algorithm's
++    /// default level. `off`/`none`/empty disables compression (`Ok(None)`).
++    pub fn parse(algorithm: &str, level: Option<i64>) -> Result<Option<Self>, String> {
++        let algorithm = match algorithm.trim().to_ascii_lowercase().as_str() {
++            "" | "off" | "none" | "false" | "0" => return Ok(None),
++            "zstd" => StoreCompressionAlgorithm::Zstd,
++            "zlib" => StoreCompressionAlgorithm::Zlib,
++            "lzo" => StoreCompressionAlgorithm::Lzo,
++            "decmpfs" => StoreCompressionAlgorithm::Decmpfs,
++            other => {
++                return Err(format!(
++                    "unknown store compression {other:?}; expected zstd, zlib, lzo, decmpfs, or off"
++                ));
++            }
++        };
++        let (range, default) = match algorithm {
++            StoreCompressionAlgorithm::Zstd => (-15..=15, Some(DEFAULT_ZSTD_LEVEL)),
++            StoreCompressionAlgorithm::Zlib => (1..=9, Some(3)),
++            StoreCompressionAlgorithm::Lzo | StoreCompressionAlgorithm::Decmpfs => {
++                if level.is_some() {
++                    let name = if algorithm == StoreCompressionAlgorithm::Lzo {
++                        "lzo"
++                    } else {
++                        "decmpfs"
++                    };
++                    return Err(format!("{name} store compression has no levels"));
++                }
++                return Ok(Some(Self {
++                    algorithm,
++                    level: None,
++                    max_bytes: DEFAULT_STORE_COMPRESSION_MAX_BYTES,
++                }));
++            }
++        };
++        let level = match level {
++            None => default,
++            Some(0) => default,
++            Some(level) if range.contains(&level) => Some(level as i8),
++            Some(level) => {
++                return Err(format!(
++                    "store compression level {level} is outside {}..={}",
++                    range.start(),
++                    range.end()
++                ));
++            }
++        };
++        Ok(Some(Self {
++            algorithm,
++            level,
++            max_bytes: DEFAULT_STORE_COMPRESSION_MAX_BYTES,
++        }))
++    }
++
++    /// Parse `store_compression_max_size`: a size such as `1MiB`, or
++    /// `unlimited` to compress outputs of every size.
++    pub fn parse_max_size(
++        value: &str,
++        parse_size: impl Fn(&str) -> Option<u64>,
++    ) -> Result<u64, String> {
++        let value = value.trim();
++        if value.eq_ignore_ascii_case("unlimited") || value.eq_ignore_ascii_case("none") {
++            return Ok(u64::MAX);
++        }
++        parse_size(value).ok_or_else(|| {
++            format!("store compression max size {value:?} is not a size such as 1MiB, or unlimited")
++        })
++    }
++}
++
+ /// Options needed by local storage; remote and compiler settings stay with the caller.
+ #[derive(Clone, Debug)]
+ pub struct Config {
+@@ -110,6 +216,9 @@ pub struct Config {
+     /// later; a hit on an entry still pending verifies its bytes first.
+     pub deferred_durability: bool,
+     pub index_mode: IndexMode,
++    /// Compress each fresh output in place before the store reflinks it, so
++    /// the build tree and the store share compressed extents. Off by default.
++    pub store_compression: Option<StoreCompression>,
+ }
+ 
+ impl From<&Config> for Config {
+@@ -157,6 +266,72 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn store_compression_parses_algorithms_and_defaults_levels() {
++        let zstd = |level| StoreCompression {
++            algorithm: StoreCompressionAlgorithm::Zstd,
++            level: Some(level),
++            max_bytes: DEFAULT_STORE_COMPRESSION_MAX_BYTES,
++        };
++        assert_eq!(StoreCompression::parse("zstd", None), Ok(Some(zstd(3))));
++        assert_eq!(
++            StoreCompression::parse(" ZSTD ", Some(0)),
++            Ok(Some(zstd(3)))
++        );
++        assert_eq!(
++            StoreCompression::parse("zstd", Some(-5)),
++            Ok(Some(zstd(-5)))
++        );
++        assert_eq!(
++            StoreCompression::parse("zstd", Some(15)),
++            Ok(Some(zstd(15)))
++        );
++        assert_eq!(
++            StoreCompression::parse("zlib", Some(9)),
++            Ok(Some(StoreCompression {
++                algorithm: StoreCompressionAlgorithm::Zlib,
++                level: Some(9),
++                max_bytes: DEFAULT_STORE_COMPRESSION_MAX_BYTES,
++            }))
++        );
++        assert_eq!(
++            StoreCompression::parse("lzo", None),
++            Ok(Some(StoreCompression {
++                algorithm: StoreCompressionAlgorithm::Lzo,
++                level: None,
++                max_bytes: DEFAULT_STORE_COMPRESSION_MAX_BYTES,
++            }))
++        );
++        for off in ["", "off", "None", "false", "0"] {
++            assert_eq!(StoreCompression::parse(off, Some(7)), Ok(None), "{off:?}");
++        }
++        assert!(StoreCompression::parse("zstd", Some(16)).is_err());
++        assert!(StoreCompression::parse("zlib", Some(10)).is_err());
++        assert!(StoreCompression::parse("lzo", Some(1)).is_err());
++        assert_eq!(
++            StoreCompression::parse("DECMPFS", None),
++            Ok(Some(StoreCompression {
++                algorithm: StoreCompressionAlgorithm::Decmpfs,
++                level: None,
++                max_bytes: DEFAULT_STORE_COMPRESSION_MAX_BYTES,
++            }))
++        );
++        assert!(StoreCompression::parse("decmpfs", Some(1)).is_err());
++        assert!(StoreCompression::parse("lzfse", None).is_err());
++        assert!(StoreCompression::parse("brotli", None).is_err());
++    }
++
++    #[test]
++    fn store_compression_max_size_takes_a_size_or_unlimited() {
++        let size = |value: &str| (value == "4MiB").then_some(4 << 20);
++        assert_eq!(StoreCompression::parse_max_size("4MiB", size), Ok(4 << 20));
++        assert_eq!(
++            StoreCompression::parse_max_size(" Unlimited ", size),
++            Ok(u64::MAX)
++        );
++        assert!(StoreCompression::parse_max_size("lots", size).is_err());
++    }
++
+     #[test]
+     fn index_mode_parses_each_mode_and_rejects_the_rest() {
+         for (value, expected) in [
+@@ -216,6 +391,7 @@ mod tests {
+             upload_spool_max_jobs: 2,
+             deferred_durability: false,
+             index_mode: IndexMode::default(),
++            store_compression: None,
+         };
+         let second = Config {
+             cache_dir: PathBuf::from("second/cache"),
+diff --git a/crates/kache-fs/Cargo.toml b/crates/kache-fs/Cargo.toml
+index 52c12652..d3635457 100644
+--- a/crates/kache-fs/Cargo.toml
++++ b/crates/kache-fs/Cargo.toml
+@@ -19,6 +19,7 @@ tempfile = { version = "3", optional = true }
+ 
+ [dev-dependencies]
+ serde_json = "1"
++tempfile = "3"
+ 
+ [features]
+ default = []
+@@ -28,6 +29,9 @@ testing = ["dep:tempfile"]
+ 
+ [lints.rust]
+ warnings = "deny"
++# `--cfg kache_decmpfs` builds APFS compression (src/apfs_compress.rs), which
++# also needs a macOS `decmpfs = "0.1.5"` dependency; see src/compress.rs.
++unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kache_decmpfs)"] }
+ 
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { version = "0.61", features = [
+diff --git a/crates/kache-fs/src/apfs_compress.rs b/crates/kache-fs/src/apfs_compress.rs
+new file mode 100644
+index 00000000..ce2db686
+--- /dev/null
++++ b/crates/kache-fs/src/apfs_compress.rs
+@@ -0,0 +1,144 @@
++//! APFS transparent compression of a fresh output, through the `decmpfs` crate.
++//! Built only with `--cfg kache_decmpfs` and that dependency (see
++//! `compress.rs`).
++//!
++//! `decmpfs::compress_file` encodes the file with the system libcompression
++//! into a sibling temp file (an empty data fork, the `com.apple.decmpfs` and
++//! `com.apple.ResourceFork` xattrs and `UF_COMPRESSED`), checks that the kernel
++//! reads back the original bytes, and renames it over the file. A crash leaves
++//! either the original or the finished file.
++//!
++//! The rename gives the path a new inode with fresh timestamps; the original
++//! access and modification times are restored so build tools that compare
++//! output mtimes see the file as the compiler left it.
++
++use std::fs::{File, FileTimes};
++use std::io;
++use std::path::Path;
++
++use crate::{CompressOutcome, Compression, CompressionAlgorithm, Sharing};
++
++pub(crate) fn compress_in_place(
++    path: &Path,
++    compression: Compression,
++) -> io::Result<CompressOutcome> {
++    let metadata = std::fs::symlink_metadata(path)?;
++    if !metadata.file_type().is_file() {
++        return Ok(CompressOutcome::Unsupported);
++    }
++    if metadata.len() < crate::MIN_COMPRESS_BYTES {
++        return Ok(CompressOutcome::TooSmall);
++    }
++    if metadata.len() > compression.max_bytes {
++        return Ok(CompressOutcome::TooLarge);
++    }
++    if compression.algorithm != CompressionAlgorithm::Decmpfs {
++        return Ok(CompressOutcome::Unsupported);
++    }
++    // A clone or hardlink shares its blocks: compressing this name would give it
++    // a private copy and keep the shared one. Unknown sharing counts as shared.
++    let sizing = crate::apfs::measure_file(path)?;
++    if sizing.nlink > 1 || sizing.sharing != Sharing::None {
++        return Ok(CompressOutcome::Shared);
++    }
++    let times = FileTimes::new()
++        .set_accessed(metadata.accessed()?)
++        .set_modified(metadata.modified()?);
++    let outcome = decmpfs::compress_file(path).map_err(|error| match error {
++        decmpfs::Error::Io { source, .. } => source,
++        decmpfs::Error::NotFound(_) => io::Error::from(io::ErrorKind::NotFound),
++    })?;
++    if std::fs::symlink_metadata(path)?.modified()? != metadata.modified()? {
++        // Read-only: the owner may set times through any descriptor, and a
++        // compressed file opened for writing is decompressed by the kernel.
++        File::open(path)?.set_times(times)?;
++    }
++    Ok(match outcome {
++        decmpfs::Outcome::Compressed { .. } | decmpfs::Outcome::AlreadyCompressed { .. } => {
++            CompressOutcome::Compressed
++        }
++        decmpfs::Outcome::NoGain { .. } => CompressOutcome::Incompressible,
++        decmpfs::Outcome::Unsupported { .. } | decmpfs::Outcome::Skipped { .. } => {
++            CompressOutcome::Unsupported
++        }
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::macos::fs::MetadataExt;
++
++    const DECMPFS: Compression = Compression {
++        algorithm: CompressionAlgorithm::Decmpfs,
++        level: None,
++        max_bytes: u64::MAX,
++    };
++
++    fn compressed(path: &Path) -> bool {
++        std::fs::metadata(path).unwrap().st_flags() & libc::UF_COMPRESSED != 0
++    }
++
++    /// On APFS a fresh output is compressed with its contents and mtime kept,
++    /// and a clone of it shares the compressed data and reads back the same.
++    #[test]
++    fn fresh_outputs_compress_and_clones_stay_compressed() {
++        let dir = tempfile::tempdir().unwrap();
++        let fresh = dir.path().join("fresh");
++        let data: Vec<u8> = b"kache apfs store compression ".repeat(40_000);
++        std::fs::write(&fresh, &data).unwrap();
++        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
++        File::options()
++            .write(true)
++            .open(&fresh)
++            .unwrap()
++            .set_times(FileTimes::new().set_modified(old).set_accessed(old))
++            .unwrap();
++
++        let outcome = compress_in_place(&fresh, DECMPFS).unwrap();
++        if outcome == CompressOutcome::Unsupported {
++            eprintln!("skipping: {} is not on APFS", dir.path().display());
++            return;
++        }
++        assert_eq!(outcome, CompressOutcome::Compressed);
++        assert!(compressed(&fresh));
++        assert_eq!(std::fs::read(&fresh).unwrap(), data);
++        assert_eq!(std::fs::metadata(&fresh).unwrap().modified().unwrap(), old);
++
++        let clone = dir.path().join("clone");
++        crate::copy::try_reflink(&fresh, &clone).unwrap();
++        assert!(compressed(&clone));
++        assert_eq!(std::fs::read(&clone).unwrap(), data);
++        assert_eq!(
++            compress_in_place(&fresh, DECMPFS).unwrap(),
++            CompressOutcome::Shared
++        );
++    }
++
++    #[test]
++    fn other_algorithms_small_files_and_directories_are_left_alone() {
++        let dir = tempfile::tempdir().unwrap();
++        let file = dir.path().join("file");
++        std::fs::write(&file, vec![b'k'; 1 << 16]).unwrap();
++        let zstd = Compression {
++            algorithm: CompressionAlgorithm::Zstd,
++            level: Some(3),
++            max_bytes: u64::MAX,
++        };
++        assert_eq!(
++            compress_in_place(&file, zstd).unwrap(),
++            CompressOutcome::Unsupported
++        );
++        let small = dir.path().join("small");
++        std::fs::write(&small, b"tiny").unwrap();
++        assert_eq!(
++            compress_in_place(&small, DECMPFS).unwrap(),
++            CompressOutcome::TooSmall
++        );
++        assert_eq!(
++            compress_in_place(dir.path(), DECMPFS).unwrap(),
++            CompressOutcome::Unsupported
++        );
++        assert!(!compressed(&file));
++    }
++}
+diff --git a/crates/kache-fs/src/compress.rs b/crates/kache-fs/src/compress.rs
+new file mode 100644
+index 00000000..fc8a6a1d
+--- /dev/null
++++ b/crates/kache-fs/src/compress.rs
+@@ -0,0 +1,158 @@
++//! Filesystem compression of a fresh output before it is shared.
++//!
++//! The store ingests compiler outputs as reflinks of the files the compiler
++//! wrote, so a compressed store directory alone never compresses them: Btrfs
++//! decides compression when data is written, and a reflink only adds a
++//! reference to existing extents. Rewriting the output compressed *before* it
++//! is shared makes the build tree and the store share compressed extents.
++//!
++//! Only a file that shares no extents is rewritten. Rewriting a shared extent
++//! would give this file a private compressed copy and keep the shared one,
++//! using more disk, not less.
++//!
++//! On APFS the same holds for clones: `decmpfs` rewrites a fresh output as an
++//! APFS transparently compressed (decmpfs) file, and a later `clonefile(2)`
++//! of it shares the compressed data. That path needs the `decmpfs` crate,
++//! whose releases pin a `libc` older than this workspace resolves, so it is
++//! built only with `--cfg kache_decmpfs` and a `decmpfs` dependency added on
++//! macOS. Without them `decmpfs` is accepted and leaves outputs as written.
++
++use std::io;
++use std::path::Path;
++
++/// A compression algorithm the filesystem applies to rewritten data.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum CompressionAlgorithm {
++    /// Btrfs zlib.
++    Zlib,
++    /// Btrfs lzo.
++    Lzo,
++    /// Btrfs zstd.
++    Zstd,
++    /// APFS transparent compression (decmpfs): LZVN, or LZFSE where LZVN
++    /// gains nothing and for outputs of 64 MiB or more.
++    Decmpfs,
++}
++
++/// The algorithm and optional level for [`compress_in_place`]. `None` takes
++/// the filesystem's default level for the algorithm.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Compression {
++    pub algorithm: CompressionAlgorithm,
++    pub level: Option<i8>,
++    /// Files larger than this are left alone: each compressed extent holds
++    /// at most 128 KiB, and a reflink of the file copies every one of them.
++    pub max_bytes: u64,
++}
++
++/// What [`compress_in_place`] did with a file.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum CompressOutcome {
++    /// The file's data was rewritten through the filesystem's compression.
++    Compressed,
++    /// Smaller than [`MIN_COMPRESS_BYTES`]; Btrfs stores such files inline.
++    TooSmall,
++    /// Larger than [`Compression::max_bytes`], and kept fast to clone.
++    TooLarge,
++    /// Some extents are shared with another file and were left alone.
++    Shared,
++    /// Not a regular file, or the filesystem cannot compress in place.
++    Unsupported,
++    /// Compressing would not save any allocation; the file was left alone.
++    Incompressible,
++}
++
++/// Files below this size are left alone: Btrfs keeps small files inline in
++/// metadata, where its own compression already applies.
++pub const MIN_COMPRESS_BYTES: u64 = 4096;
++
++/// Rewrite `path`'s data through the filesystem's compression, if it is a
++/// regular file on Btrfs (zlib, lzo, zstd) or APFS (decmpfs) that shares no
++/// extents.
++///
++/// On Btrfs:
++/// The data is flushed first: Btrfs does not recompress data that is still
++/// waiting for writeback. The rewrite is started before returning, and a
++/// later reflink of the file waits for it, so the clone shares the
++/// compressed extents.
++pub fn compress_in_place(path: &Path, compression: Compression) -> io::Result<CompressOutcome> {
++    #[cfg(target_os = "linux")]
++    {
++        crate::linux::compress_in_place(path, compression)
++    }
++    #[cfg(all(target_os = "macos", kache_decmpfs))]
++    {
++        crate::apfs_compress::compress_in_place(path, compression)
++    }
++    #[cfg(not(any(target_os = "linux", all(target_os = "macos", kache_decmpfs))))]
++    {
++        let _ = (path, compression);
++        Ok(CompressOutcome::Unsupported)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const ZSTD: Compression = Compression {
++        algorithm: CompressionAlgorithm::Zstd,
++        level: Some(3),
++        max_bytes: 1 << 20,
++    };
++
++    #[test]
++    fn large_files_are_left_alone() {
++        let dir = tempfile::tempdir().unwrap();
++        let large = dir.path().join("large");
++        std::fs::write(&large, vec![b'k'; (ZSTD.max_bytes + 1) as usize]).unwrap();
++        let outcome = compress_in_place(&large, ZSTD).unwrap();
++        if cfg!(target_os = "linux") {
++            assert_eq!(outcome, CompressOutcome::TooLarge);
++        } else {
++            assert_eq!(outcome, CompressOutcome::Unsupported);
++        }
++    }
++
++    #[test]
++    fn small_files_and_directories_are_left_alone() {
++        let dir = tempfile::tempdir().unwrap();
++        let small = dir.path().join("small");
++        std::fs::write(&small, b"tiny").unwrap();
++        assert_eq!(
++            compress_in_place(&small, ZSTD).unwrap(),
++            CompressOutcome::TooSmall
++        );
++        assert_eq!(
++            compress_in_place(dir.path(), ZSTD).unwrap(),
++            CompressOutcome::Unsupported
++        );
++    }
++
++    /// On Btrfs a fresh file is compressed and a reflink of it is then left
++    /// alone; elsewhere the call reports that it cannot compress.
++    #[test]
++    fn fresh_files_compress_and_shared_files_do_not() {
++        let dir = tempfile::tempdir_in(
++            std::env::var_os("KACHE_TEST_BTRFS_DIR").unwrap_or_else(|| std::env::temp_dir().into()),
++        )
++        .unwrap();
++        let fresh = dir.path().join("fresh");
++        std::fs::write(&fresh, vec![b'k'; 1 << 20]).unwrap();
++        let outcome = compress_in_place(&fresh, ZSTD).unwrap();
++        if outcome == CompressOutcome::Unsupported {
++            eprintln!("skipping: {} is not on Btrfs", dir.path().display());
++            return;
++        }
++        assert_eq!(outcome, CompressOutcome::Compressed);
++        assert_eq!(std::fs::read(&fresh).unwrap(), vec![b'k'; 1 << 20]);
++
++        let clone = dir.path().join("clone");
++        crate::copy::try_reflink(&fresh, &clone).unwrap();
++        assert_eq!(
++            compress_in_place(&fresh, ZSTD).unwrap(),
++            CompressOutcome::Shared
++        );
++        assert_eq!(std::fs::read(&clone).unwrap(), vec![b'k'; 1 << 20]);
++    }
++}
+diff --git a/crates/kache-fs/src/lib.rs b/crates/kache-fs/src/lib.rs
+index 093dddc6..fc2659f6 100644
+--- a/crates/kache-fs/src/lib.rs
++++ b/crates/kache-fs/src/lib.rs
+@@ -24,6 +24,11 @@ pub use clock::mtime_written_now;
+ #[cfg(feature = "staging")]
+ pub use clock::sample_write_clock;
+ 
++mod compress;
++pub use compress::{
++    CompressOutcome, Compression, CompressionAlgorithm, MIN_COMPRESS_BYTES, compress_in_place,
++};
++
+ mod copy;
+ #[cfg(windows)]
+ pub use copy::windows_cluster_size;
+@@ -42,6 +47,8 @@ pub use ledger::{InodeId, InodeLedger};
+ 
+ #[cfg(target_os = "macos")]
+ mod apfs;
++#[cfg(all(target_os = "macos", kache_decmpfs))]
++mod apfs_compress;
+ #[cfg(any(target_os = "macos", test))]
+ mod apfs_values;
+ #[cfg(any(target_os = "linux", test))]
+diff --git a/crates/kache-fs/src/linux.rs b/crates/kache-fs/src/linux.rs
+index 6b6a48b9..ae11a752 100644
+--- a/crates/kache-fs/src/linux.rs
++++ b/crates/kache-fs/src/linux.rs
+@@ -98,6 +98,133 @@ fn fiemap(file: &File) -> io::Result<Option<Accounting>> {
+     })
+ }
+ 
++const BTRFS_SUPER_MAGIC: libc::c_long = 0x9123_683e;
++/// `_IOW(BTRFS_IOCTL_MAGIC, 16, struct btrfs_ioctl_defrag_range_args)`.
++const BTRFS_IOC_DEFRAG_RANGE: libc::c_ulong = 0x4030_9410;
++const BTRFS_DEFRAG_RANGE_COMPRESS: u64 = 1;
++const BTRFS_DEFRAG_RANGE_START_IO: u64 = 2;
++const BTRFS_DEFRAG_RANGE_COMPRESS_LEVEL: u64 = 4;
++
++/// `struct btrfs_ioctl_defrag_range_args` with the `compress` union member
++/// that carries a level (Linux 6.15 and later).
++#[repr(C)]
++struct DefragRangeArgs {
++    start: u64,
++    len: u64,
++    flags: u64,
++    extent_thresh: u32,
++    compress_type: u8,
++    compress_level: i8,
++    _pad: u16,
++    _unused: [u32; 4],
++}
++
++const _: () = assert!(std::mem::size_of::<DefragRangeArgs>() == 48);
++
++fn btrfs_compress_type(algorithm: crate::CompressionAlgorithm) -> Option<u8> {
++    match algorithm {
++        crate::CompressionAlgorithm::Zlib => Some(1),
++        crate::CompressionAlgorithm::Lzo => Some(2),
++        crate::CompressionAlgorithm::Zstd => Some(3),
++        crate::CompressionAlgorithm::Decmpfs => None,
++    }
++}
++
++fn defrag_compress(file: &File, compression: crate::Compression) -> io::Result<()> {
++    let compress_type = btrfs_compress_type(compression.algorithm)
++        .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
++    let mut flags = BTRFS_DEFRAG_RANGE_COMPRESS | BTRFS_DEFRAG_RANGE_START_IO;
++    if compression.level.is_some() {
++        flags |= BTRFS_DEFRAG_RANGE_COMPRESS_LEVEL;
++    }
++    let args = DefragRangeArgs {
++        start: 0,
++        len: u64::MAX,
++        flags,
++        // Rewrite every extent, however large: the point is to compress.
++        extent_thresh: 1,
++        compress_type,
++        compress_level: compression.level.unwrap_or(0),
++        _pad: 0,
++        _unused: [0; 4],
++    };
++    // SAFETY: `args` matches the kernel's 48-byte argument struct and lives
++    // for the duration of the call; the kernel only reads it.
++    let rc = unsafe {
++        libc::ioctl(
++            file.as_raw_fd(),
++            BTRFS_IOC_DEFRAG_RANGE as _,
++            &raw const args,
++        )
++    };
++    if rc == 0 {
++        Ok(())
++    } else {
++        Err(io::Error::last_os_error())
++    }
++}
++
++fn is_btrfs(file: &File) -> io::Result<bool> {
++    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
++    // SAFETY: `fstatfs` fills the provided buffer on success.
++    let rc = unsafe { libc::fstatfs(file.as_raw_fd(), stats.as_mut_ptr()) };
++    if rc != 0 {
++        return Err(io::Error::last_os_error());
++    }
++    // SAFETY: initialized by the successful call above.
++    let stats = unsafe { stats.assume_init() };
++    Ok(stats.f_type as libc::c_long == BTRFS_SUPER_MAGIC)
++}
++
++pub(crate) fn compress_in_place(
++    path: &Path,
++    compression: crate::Compression,
++) -> io::Result<crate::CompressOutcome> {
++    let metadata = std::fs::symlink_metadata(path)?;
++    if !metadata.file_type().is_file() || btrfs_compress_type(compression.algorithm).is_none() {
++        return Ok(crate::CompressOutcome::Unsupported);
++    }
++    if metadata.len() < crate::MIN_COMPRESS_BYTES {
++        return Ok(crate::CompressOutcome::TooSmall);
++    }
++    if metadata.len() > compression.max_bytes {
++        return Ok(crate::CompressOutcome::TooLarge);
++    }
++    // Defragmentation needs a writable descriptor; it does not change content.
++    let file = OpenOptions::new()
++        .read(true)
++        .write(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
++        .open(path)?;
++    if !is_btrfs(&file)? {
++        return Ok(crate::CompressOutcome::Unsupported);
++    }
++    // Btrfs skips ranges still waiting for writeback, so flush them first.
++    file.sync_data()?;
++    // An unknown extent state counts as shared: leave the file alone.
++    match fiemap(&file)?.map(|accounting| accounting.sharing()) {
++        Some(crate::Sharing::None) => {}
++        _ => return Ok(crate::CompressOutcome::Shared),
++    }
++    match defrag_compress(&file, compression) {
++        // Kernels before 6.15 reject the level flag; use the default level.
++        Err(error)
++            if compression.level.is_some()
++                && matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL)) =>
++        {
++            defrag_compress(
++                &file,
++                crate::Compression {
++                    level: None,
++                    ..compression
++                },
++            )?;
++        }
++        result => result?,
++    }
++    Ok(crate::CompressOutcome::Compressed)
++}
++
+ pub(crate) fn measure_file(path: &Path) -> io::Result<FileSizing> {
+     LinuxProbe { supported: true }.measure_file(path)
+ }
+diff --git a/crates/kache-store/src/store.rs b/crates/kache-store/src/store.rs
+index 4b17c28d..b983bde3 100644
+--- a/crates/kache-store/src/store.rs
++++ b/crates/kache-store/src/store.rs
+@@ -434,6 +434,38 @@ fn materialize_blob(source: &Path, blob: &Path, allow_hardlink: bool) -> Result<
+     materialize_blob_with_durability(source, blob, allow_hardlink, true)
+ }
+ 
++/// Rewrite a fresh output through Btrfs or APFS compression before the store
++/// reflinks it, so the build tree and the store share compressed extents.
++/// Best-effort: an output that cannot be compressed is stored as it is.
++fn compress_output_for_store(
++    source: &Path,
++    compression: kache_core::store_config::StoreCompression,
++) {
++    use kache_core::store_config::StoreCompressionAlgorithm as Algorithm;
++    let compression = kache_fs::Compression {
++        algorithm: match compression.algorithm {
++            Algorithm::Zstd => kache_fs::CompressionAlgorithm::Zstd,
++            Algorithm::Zlib => kache_fs::CompressionAlgorithm::Zlib,
++            Algorithm::Lzo => kache_fs::CompressionAlgorithm::Lzo,
++            Algorithm::Decmpfs => kache_fs::CompressionAlgorithm::Decmpfs,
++        },
++        level: compression.level,
++        max_bytes: compression.max_bytes,
++    };
++    match kache_fs::compress_in_place(source, compression) {
++        Ok(outcome) => {
++            tracing::trace!(path = %source.display(), ?outcome, "store compression");
++        }
++        Err(error) => {
++            tracing::debug!(
++                path = %source.display(),
++                %error,
++                "store compression failed; storing the output uncompressed"
++            );
++        }
++    }
++}
++
+ fn materialize_blob_with_durability(
+     source: &Path,
+     blob: &Path,
+@@ -4463,6 +4495,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
+         let tmp = free_staging_path(|nonce| dir.join(format!("stage-{pid}-{nonce}.tmp")))
+             .with_context(|| format!("reserving a staging name in {}", dir.display()))?;
+ 
++        if let Some(compression) = self.config.store_compression {
++            compress_output_for_store(source, compression);
++        }
++
+         let stage = |tmp: &Path, allow_hardlink: bool| -> Result<(StoreIngest, bool)> {
+             // Short-circuit: the real reflink is only attempted when no test
+             // emulation claimed the staging slot, and never when the
+diff --git a/crates/kache-store/src/store/tests.rs b/crates/kache-store/src/store/tests.rs
+index 462e7987..39961d16 100644
+--- a/crates/kache-store/src/store/tests.rs
++++ b/crates/kache-store/src/store/tests.rs
+@@ -3614,6 +3614,7 @@ fn test_config(dir: &Path) -> Config {
+         upload_spool_max_jobs: 65_536,
+         deferred_durability: false,
+         index_mode: IndexMode::default(),
++        store_compression: None,
+     }
+ }
+ 
+diff --git a/src/cli/tests.rs b/src/cli/tests.rs
+index ca00731a..bb2f086b 100644
+--- a/src/cli/tests.rs
++++ b/src/cli/tests.rs
+@@ -3943,6 +3943,7 @@ fn save_manifest_config(
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         trust_daemon_execution: false,
+         native_runtime_warmup: true,
+diff --git a/src/compiler_store.rs b/src/compiler_store.rs
+index 9c47a484..6b38dda6 100644
+--- a/src/compiler_store.rs
++++ b/src/compiler_store.rs
+@@ -127,6 +127,7 @@ mod tests {
+             held_bytes_budget: Default::default(),
+             upload_spool_max_jobs: 128,
+             deferred_durability: false,
++            store_compression: None,
+             index_mode: Default::default(),
+         })
+         .unwrap();
+diff --git a/src/config_tui.rs b/src/config_tui.rs
+index c4f9a12f..fc452f4b 100644
+--- a/src/config_tui.rs
++++ b/src/config_tui.rs
+@@ -2170,6 +2170,9 @@ mod tests {
+                 out_dir_alias: None,
+                 out_dir_alias_root: None,
+                 deferred_durability: None,
++                store_compression: None,
++                store_compression_level: None,
++                store_compression_max_size: None,
+                 daemon_publish: None,
+                 trust_daemon_execution: None,
+                 native_runtime_warmup: Some(false),
+diff --git a/src/daemon/tests.rs b/src/daemon/tests.rs
+index 10b3d287..c50a3278 100644
+--- a/src/daemon/tests.rs
++++ b/src/daemon/tests.rs
+@@ -1820,6 +1820,7 @@ pub(super) fn test_config(dir: &Path) -> Config {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         trust_daemon_execution: false,
+         daemon_execution_concurrency: None,
+diff --git a/src/fallback_planner.rs b/src/fallback_planner.rs
+index ea784d97..b76df337 100644
+--- a/src/fallback_planner.rs
++++ b/src/fallback_planner.rs
+@@ -527,6 +527,7 @@ mod tests {
+             out_dir_alias: true,
+             out_dir_alias_root: None,
+             deferred_durability: false,
++            store_compression: None,
+             daemon_publish: false,
+             trust_daemon_execution: false,
+             native_runtime_warmup: true,
+diff --git a/src/remote_layout.rs b/src/remote_layout.rs
+index 9ade2133..604b5ff2 100644
+--- a/src/remote_layout.rs
++++ b/src/remote_layout.rs
+@@ -1203,6 +1203,7 @@ pub(crate) mod tests {
+             out_dir_alias: true,
+             out_dir_alias_root: None,
+             deferred_durability: false,
++            store_compression: None,
+             daemon_publish: false,
+             trust_daemon_execution: false,
+             native_runtime_warmup: true,
+@@ -1339,6 +1340,7 @@ pub(crate) mod tests {
+             out_dir_alias: true,
+             out_dir_alias_root: None,
+             deferred_durability: false,
++            store_compression: None,
+             daemon_publish: false,
+             trust_daemon_execution: false,
+             native_runtime_warmup: true,
+@@ -1684,6 +1686,7 @@ pub(crate) mod tests {
+             out_dir_alias: true,
+             out_dir_alias_root: None,
+             deferred_durability: false,
++            store_compression: None,
+             daemon_publish: false,
+             trust_daemon_execution: false,
+             native_runtime_warmup: true,
+@@ -1877,6 +1880,7 @@ pub(crate) mod tests {
+             out_dir_alias: true,
+             out_dir_alias_root: None,
+             deferred_durability: false,
++            store_compression: None,
+             daemon_publish: false,
+             trust_daemon_execution: false,
+             native_runtime_warmup: true,
+diff --git a/src/remote_plan.rs b/src/remote_plan.rs
+index a3354e77..c5a6431a 100644
+--- a/src/remote_plan.rs
++++ b/src/remote_plan.rs
+@@ -85,6 +85,7 @@ mod tests {
+             out_dir_alias: true,
+             out_dir_alias_root: None,
+             deferred_durability: false,
++            store_compression: None,
+             daemon_publish: false,
+             trust_daemon_execution: false,
+             native_runtime_warmup: true,
+diff --git a/src/report/tests.rs b/src/report/tests.rs
+index ed3045d7..070d86ae 100644
+--- a/src/report/tests.rs
++++ b/src/report/tests.rs
+@@ -685,6 +685,7 @@ fn write_test_events(dir: &std::path::Path) -> Config {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         native_runtime_warmup: true,
+         trust_daemon_execution: false,
+@@ -2547,6 +2548,7 @@ fn test_missing_transfer_data() {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         native_runtime_warmup: true,
+         trust_daemon_execution: false,
+@@ -2669,6 +2671,7 @@ fn test_suggestion_high_miss_share() {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         native_runtime_warmup: true,
+         trust_daemon_execution: false,
+@@ -2790,6 +2793,7 @@ fn test_suggestion_high_hit_overhead() {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         native_runtime_warmup: true,
+         trust_daemon_execution: false,
+@@ -2912,6 +2916,7 @@ fn test_suggestion_network_download_failures_and_fanout() {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         native_runtime_warmup: true,
+         trust_daemon_execution: false,
+@@ -3039,6 +3044,7 @@ fn test_suggestion_network_latency_thresholds() {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         native_runtime_warmup: true,
+         trust_daemon_execution: false,
+@@ -3569,6 +3575,7 @@ fn test_empty_report() {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         native_runtime_warmup: true,
+         trust_daemon_execution: false,
+@@ -4072,6 +4079,7 @@ fn report_counts_each_download_transfer_format() {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         native_runtime_warmup: true,
+         trust_daemon_execution: false,
+diff --git a/src/test_support.rs b/src/test_support.rs
+index bcfbfea3..75c502a5 100644
+--- a/src/test_support.rs
++++ b/src/test_support.rs
+@@ -97,6 +97,7 @@ pub(crate) fn test_config(cache_dir: PathBuf) -> crate::config::Config {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: true,
+         trust_daemon_execution: false,
+         native_runtime_warmup: true,
+diff --git a/src/tui/tests.rs b/src/tui/tests.rs
+index 081b17a2..9534ef6a 100644
+--- a/src/tui/tests.rs
++++ b/src/tui/tests.rs
+@@ -121,6 +121,7 @@ fn test_config() -> Config {
+         out_dir_alias: true,
+         out_dir_alias_root: None,
+         deferred_durability: false,
++        store_compression: None,
+         daemon_publish: false,
+         trust_daemon_execution: false,
+         native_runtime_warmup: true,
+-- 
+2.56.1
+

@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Sat, 28 Nov 2026 14:41:53 -0800
+Subject: [PATCH] Build APFS store compression with decmpfs on macOS
+
+Add the macOS decmpfs dependency and enable kache_decmpfs from a build
+script. decmpfs pins libc exactly, older than the workspace resolves, so
+this belongs to the MacPorts port, which relaxes the vendored pin; Linux
+builds keep the workspace free of it.
+---
+ Cargo.lock                      | 20 ++++++++++++++++++++
+ crates/kache-fs/Cargo.toml      |  3 +++
+ crates/kache-fs/build.rs        |  9 +++++++++
+ crates/kache-fs/src/compress.rs |  2 +-
+ 4 files changed, 33 insertions(+), 1 deletion(-)
+ create mode 100644 crates/kache-fs/build.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 8d44c2d6..e162388a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -949,6 +949,16 @@ dependencies = [
+  "syn 3.0.10",
+ ]
+ 
++[[package]]
++name = "decmpfs"
++version = "0.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c578d5a4766403b66897832d7cea401ab57d45e5b7a1e4f515d9c6ce0b74409e"
++dependencies = [
++ "libc",
++ "windows-sys 0.59.0",
++]
++
+ [[package]]
+ name = "deltae"
+ version = "0.3.2"
+@@ -2476,6 +2486,7 @@ dependencies = [
+ name = "kache-fs"
+ version = "2.3.1"
+ dependencies = [
++ "decmpfs",
+  "libc",
+  "serde",
+  "serde_json",
+@@ -6274,6 +6285,15 @@ dependencies = [
+  "windows-targets",
+ ]
+ 
++[[package]]
++name = "windows-sys"
++version = "0.59.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
++dependencies = [
++ "windows-targets",
++]
++
+ [[package]]
+ name = "windows-sys"
+ version = "0.61.2"
+diff --git a/crates/kache-fs/Cargo.toml b/crates/kache-fs/Cargo.toml
+index d3635457..1e673232 100644
+--- a/crates/kache-fs/Cargo.toml
++++ b/crates/kache-fs/Cargo.toml
+@@ -33,6 +33,9 @@ warnings = "deny"
+ # also needs a macOS `decmpfs = "0.1.5"` dependency; see src/compress.rs.
+ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kache_decmpfs)"] }
+ 
++[target.'cfg(target_os = "macos")'.dependencies]
++decmpfs = "0.1.5"
++
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { version = "0.61", features = [
+     "Win32_Foundation",
+diff --git a/crates/kache-fs/build.rs b/crates/kache-fs/build.rs
+new file mode 100644
+index 00000000..daabdbb7
+--- /dev/null
++++ b/crates/kache-fs/build.rs
+@@ -0,0 +1,9 @@
++//! MacPorts builds APFS store compression: the port adds the macOS `decmpfs`
++//! dependency and relaxes its `libc` pin, which the workspace cannot do on
++//! every platform.
++fn main() {
++    println!("cargo::rerun-if-changed=build.rs");
++    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
++        println!("cargo::rustc-cfg=kache_decmpfs");
++    }
++}
+diff --git a/crates/kache-fs/src/compress.rs b/crates/kache-fs/src/compress.rs
+index fc8a6a1d..92d024bb 100644
+--- a/crates/kache-fs/src/compress.rs
++++ b/crates/kache-fs/src/compress.rs
+@@ -107,7 +107,7 @@ mod tests {
+         let large = dir.path().join("large");
+         std::fs::write(&large, vec![b'k'; (ZSTD.max_bytes + 1) as usize]).unwrap();
+         let outcome = compress_in_place(&large, ZSTD).unwrap();
+-        if cfg!(target_os = "linux") {
++        if cfg!(any(target_os = "linux", all(target_os = "macos", kache_decmpfs))) {
+             assert_eq!(outcome, CompressOutcome::TooLarge);
+         } else {
+             assert_eq!(outcome, CompressOutcome::Unsupported);
+-- 
+2.56.1
+
